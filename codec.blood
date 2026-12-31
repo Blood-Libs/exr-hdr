@@ -1,0 +1,690 @@
+/// OpenEXR 2.0 scanline pixel codecs (`NONE`, `RLE`, `ZIPS`, `ZIP`), fused OpenEXR
+/// predictor/interleaver, zero-allocation slice decoding (`NONE`/`RLE`), and reusable
+/// stateful `ExrDecoder` (`decode_scanline_block_in_place`, `decode_scanline_block_into`,
+/// `decode_part_rgba_into`).
+namespace exr_hdr
+
+/// Default anti-zip-bomb limit per decompressed scanline block (`64 MiB`).
+pub const DEFAULT_MAX_DECOMPRESSED_BYTES: u64 = 67_108_864u64
+
+priv const RLE_MIN_RUN: u64 = 3u64
+priv const RLE_MAX_RUN: u64 = 127u64
+
+// ---------------------------------------------------------------------------
+// OpenEXR Predictor & Byte Interleaver (Encode & Fused Fast Decode)
+// ---------------------------------------------------------------------------
+
+/// Apply OpenEXR delta reconstruction (`differences_to_samples`) in-place on `buf[0..len]`.
+///
+/// Reverses `t[i] = (src[i] - src[i-1] + 128) & 0xFF` using 2-way ILP unrolling:
+/// `s0 = (prev + d0 - 128) & 0xFF`, `s1 = (prev + d0 + d1 - 256) & 0xFF`.
+@overflow(wrap)
+pub fn reconstruct_differences_in_place(mut buf: [u8], len: u64) {
+    if len <= 1u64 {
+        return ()
+    }
+    let prev: i32 = buf[0u64].to_i32()
+    let i: u64 = 1u64
+    while i + 2u64 <= len {
+        let d0: i32 = buf[i].to_i32()
+        let d1: i32 = buf[i + 1u64].to_i32()
+        let s0: i32 = (prev + d0 - 128i32) & 0xFFi32
+        let s1: i32 = (prev + d0 + d1 - 256i32) & 0xFFi32
+        buf[i] = s0.to_u8()
+        buf[i + 1u64] = s1.to_u8()
+        prev = s1
+        i += 2u64
+    }
+    if i < len {
+        let s: i32 = (prev + buf[i].to_i32() - 128i32) & 0xFFi32
+        buf[i] = s.to_u8()
+    }
+}
+
+/// Apply OpenEXR byte interleaving (`interleave_byte_blocks`) from `src[0..len]` into `dst[0..len]`.
+@overflow(wrap)
+pub fn interleave_bytes_into(src: [u8], mut dst: [u8], len: u64) {
+    if len == 0u64 {
+        return ()
+    }
+    let half1: u64 = (len + 1u64) >> 1u64
+    let half2: u64 = len >> 1u64
+    let i: u64 = 0u64
+    while i + 2u64 <= half2 {
+        let o: u64 = i << 1u64
+        dst[o] = src[i]
+        dst[o + 1u64] = src[half1 + i]
+        dst[o + 2u64] = src[i + 1u64]
+        dst[o + 3u64] = src[half1 + i + 1u64]
+        i += 2u64
+    }
+    while i < half2 {
+        let o: u64 = i << 1u64
+        dst[o] = src[i]
+        dst[o + 1u64] = src[half1 + i]
+        i += 1u64
+    }
+    if (len & 1u64) != 0u64 {
+        dst[len - 1u64] = src[half1 - 1u64]
+    }
+}
+
+/// Fused OpenEXR decode transform: delta reconstruction + byte interleaving from `tmp[0..len]`
+/// directly into `dst[0..len]` without an intermediate `copy_from_slice` pass.
+///
+/// Pass 1 reconstructs the first half `tmp[0..half1]` in-place (2-way ILP);
+/// Pass 2 reconstructs the second half `tmp[half1..len]` on the fly while interleaving
+/// `(even, odd)` pairs straight into `dst[0..len]`.
+@overflow(wrap)
+pub fn reconstruct_and_interleave(mut tmp: [u8], mut dst: [u8], len: u64) {
+    if len == 0u64 {
+        return ()
+    }
+    if len == 1u64 {
+        dst[0u64] = tmp[0u64]
+        return ()
+    }
+    let half1: u64 = (len + 1u64) >> 1u64
+    let half2: u64 = len >> 1u64
+
+    // Pass 1: reconstruct first half in-place, tracking final byte as carry into second half.
+    let prev: i32 = tmp[0u64].to_i32()
+    let i: u64 = 1u64
+    while i + 2u64 <= half1 {
+        let d0: i32 = tmp[i].to_i32()
+        let d1: i32 = tmp[i + 1u64].to_i32()
+        let s0: i32 = (prev + d0 - 128i32) & 0xFFi32
+        let s1: i32 = (prev + d0 + d1 - 256i32) & 0xFFi32
+        tmp[i] = s0.to_u8()
+        tmp[i + 1u64] = s1.to_u8()
+        prev = s1
+        i += 2u64
+    }
+    if i < half1 {
+        prev = (prev + tmp[i].to_i32() - 128i32) & 0xFFi32
+        tmp[i] = prev.to_u8()
+    }
+
+    // Pass 2: fuse second-half delta reconstruction with even/odd interleaving into `dst`.
+    let j: u64 = 0u64
+    while j + 2u64 <= half2 {
+        let d0: i32 = tmp[half1 + j].to_i32()
+        let d1: i32 = tmp[half1 + j + 1u64].to_i32()
+        let o0: i32 = (prev + d0 - 128i32) & 0xFFi32
+        let o1: i32 = (prev + d0 + d1 - 256i32) & 0xFFi32
+        let out_p: u64 = j << 1u64
+        dst[out_p] = tmp[j]
+        dst[out_p + 1u64] = o0.to_u8()
+        dst[out_p + 2u64] = tmp[j + 1u64]
+        dst[out_p + 3u64] = o1.to_u8()
+        prev = o1
+        j += 2u64
+    }
+    while j < half2 {
+        let d: i32 = tmp[half1 + j].to_i32()
+        prev = (prev + d - 128i32) & 0xFFi32
+        let out_p: u64 = j << 1u64
+        dst[out_p] = tmp[j]
+        dst[out_p + 1u64] = prev.to_u8()
+        j += 1u64
+    }
+    if (len & 1u64) != 0u64 {
+        dst[len - 1u64] = tmp[half1 - 1u64]
+    }
+}
+
+/// OpenEXR encode pre-transform: separate even/odd bytes from `src[0..len]` into `dst[0..len]`
+/// and apply delta prediction (`samples_to_differences`) in-place on `dst[0..len]`.
+@overflow(wrap)
+pub fn separate_and_diff(src: [u8], mut dst: [u8], len: u64) {
+    if len == 0u64 {
+        return ()
+    }
+    let half1: u64 = (len + 1u64) >> 1u64
+    let half2: u64 = len >> 1u64
+
+    // Step 1: separate even bytes to [0..half1] and odd bytes to [half1..len].
+    let i: u64 = 0u64
+    while i + 2u64 <= half2 {
+        let sp: u64 = i << 1u64
+        dst[i] = src[sp]
+        dst[half1 + i] = src[sp + 1u64]
+        dst[i + 1u64] = src[sp + 2u64]
+        dst[half1 + i + 1u64] = src[sp + 3u64]
+        i += 2u64
+    }
+    while i < half2 {
+        let sp: u64 = i << 1u64
+        dst[i] = src[sp]
+        dst[half1 + i] = src[sp + 1u64]
+        i += 1u64
+    }
+    if (len & 1u64) != 0u64 {
+        dst[half1 - 1u64] = src[len - 1u64]
+    }
+
+    // Step 2: delta encode dst[1..len] using 4x unrolled independent diffs.
+    let prev: i32 = dst[0u64].to_i32()
+    let k: u64 = 1u64
+    while k + 4u64 <= len {
+        let s0: i32 = dst[k].to_i32()
+        let s1: i32 = dst[k + 1u64].to_i32()
+        let s2: i32 = dst[k + 2u64].to_i32()
+        let s3: i32 = dst[k + 3u64].to_i32()
+        dst[k] = ((s0 - prev + 128i32) & 0xFFi32).to_u8()
+        dst[k + 1u64] = ((s1 - s0 + 128i32) & 0xFFi32).to_u8()
+        dst[k + 2u64] = ((s2 - s1 + 128i32) & 0xFFi32).to_u8()
+        dst[k + 3u64] = ((s3 - s2 + 128i32) & 0xFFi32).to_u8()
+        prev = s3
+        k += 4u64
+    }
+    while k < len {
+        let cur: i32 = dst[k].to_i32()
+        dst[k] = ((cur - prev + 128i32) & 0xFFi32).to_u8()
+        prev = cur
+        k += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OpenEXR RLE Codec (Zero-Alloc Decode + Canonical Encode)
+// ---------------------------------------------------------------------------
+
+/// Decompress an OpenEXR RLE token stream `src` directly into `dst[0..expected_len]`
+/// with **0 heap allocations**.
+///
+/// Token framing (OpenEXR `ImfRle.cpp` / `exr` crate):
+/// - `count: i8 >= 0`: repeat the single following byte `count + 1` times (`1..=128`).
+/// - `count: i8 < 0`: copy the next `-count` literal bytes verbatim (`1..=128`).
+@overflow(wrap)
+pub fn rle_decompress_into(
+    src: [u8],
+    mut dst: [u8],
+    expected_len: u64,
+) -> u64 fails { ExrError } {
+    if dst.len() < expected_len {
+        fail .OutputBufferTooSmall { needed: expected_len, available: dst.len() }
+    }
+    let slen: u64 = src.len()
+    let sp: u64 = 0u64
+    let dp: u64 = 0u64
+
+    while sp < slen && dp < expected_len {
+        let hdr: u8 = src[sp]
+        sp += 1u64
+        if hdr >= 128u8 {
+            // Negative signed i8: literal copy of (256 - hdr) bytes.
+            let lit_len: u64 = 256u64 - hdr.to_u64()
+            if lit_len > slen - sp {
+                fail .InvalidRleData { offset: sp }
+            }
+            if lit_len > expected_len - dp {
+                fail .InvalidRleData { offset: sp }
+            }
+            let end_dp: u64 = dp + lit_len
+            while dp + 4u64 <= end_dp {
+                dst[dp] = src[sp]
+                dst[dp + 1u64] = src[sp + 1u64]
+                dst[dp + 2u64] = src[sp + 2u64]
+                dst[dp + 3u64] = src[sp + 3u64]
+                dp += 4u64
+                sp += 4u64
+            }
+            while dp < end_dp {
+                dst[dp] = src[sp]
+                dp += 1u64
+                sp += 1u64
+            }
+        } else {
+            // Non-negative signed i8: run of (hdr + 1) copies of next byte.
+            let run_len: u64 = hdr.to_u64() + 1u64
+            if sp >= slen {
+                fail .InvalidRleData { offset: sp }
+            }
+            if run_len > expected_len - dp {
+                fail .InvalidRleData { offset: sp }
+            }
+            let val: u8 = src[sp]
+            sp += 1u64
+            let end_dp: u64 = dp + run_len
+            while dp + 4u64 <= end_dp {
+                dst[dp] = val
+                dst[dp + 1u64] = val
+                dst[dp + 2u64] = val
+                dst[dp + 3u64] = val
+                dp += 4u64
+            }
+            while dp < end_dp {
+                dst[dp] = val
+                dp += 1u64
+            }
+        }
+    }
+
+    if dp != expected_len {
+        fail .DecompressedSizeMismatch { expected: expected_len, actual: dp }
+    }
+    dp
+}
+
+/// Compress `src` using the canonical OpenEXR RLE algorithm (`MIN_RUN = 3`, `MAX_RUN = 127`),
+/// clearing and appending to `out`.
+@overflow(wrap)
+pub fn rle_compress_into(src: [u8], mut out: Vec<u8>) {
+    out.clear()
+    let n: u64 = src.len()
+    let run_start: u64 = 0u64
+    let run_end: u64 = 1u64
+
+    while run_start < n {
+        while run_end < n
+            && src[run_start] == src[run_end]
+            && (run_end - run_start) < (RLE_MAX_RUN + 1u64)
+        {
+            run_end += 1u64
+        }
+
+        if run_end - run_start >= RLE_MIN_RUN {
+            out.push((run_end - run_start - 1u64).to_u8())
+            out.push(src[run_start])
+            run_start = run_end
+            run_end = run_start + 1u64
+        } else {
+            while run_end < n
+                && (run_end + 1u64 >= n
+                    || src[run_end] != src[run_end + 1u64]
+                    || run_end + 2u64 >= n
+                    || src[run_end + 1u64] != src[run_end + 2u64])
+                && (run_end - run_start) < RLE_MAX_RUN
+            {
+                run_end += 1u64
+            }
+            let lit_len: u64 = run_end - run_start
+            out.push((256u64 - lit_len).to_u8())
+            let k: u64 = run_start
+            while k < run_end {
+                out.push(src[k])
+                k += 1u64
+            }
+            run_start = run_end
+            run_end = run_start + 1u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scanline Block Result Types & Zero-Alloc Slice Decode (`NONE` + `RLE`)
+// ---------------------------------------------------------------------------
+
+/// Metadata returned when decoding a scanline block into a caller buffer.
+@derive(Copy, Eq, Show)
+pub struct ScanlineBlockMeta {
+    pub y_coordinate: i32
+    pub lines_in_block: u64
+    pub byte_len: u64
+}
+
+/// Zero-copy / borrowed view of a decoded scanline block in raw little-endian OpenEXR layout
+/// (`for line in 0..lines_in_block: for ch in sorted_channels: width samples LE`).
+@derive(Copy)
+pub struct ScanlineBlockView {
+    pub y_coordinate: i32
+    pub lines_in_block: u64
+    pub raw_bytes: [u8]
+}
+
+/// Decode a `NONE` or `RLE` (or uncompressed-fallback) scanline chunk into caller-provided
+/// `tmp` and `out` slices with **0 heap allocations** (`@budget(max_heap_allocs: 0)` safe).
+pub fn decode_scanline_chunk_zero_alloc(
+    part: PartHeaderView,
+    chunk_idx: u64,
+    mut tmp: [u8],
+    mut out: [u8],
+) -> ScanlineBlockMeta fails { ExrError } {
+    let ch: ScanlineChunkView = part.scanline_chunk(chunk_idx)?
+    let expected: u64 = ch.expected_uncompressed_bytes
+    if out.len() < expected {
+        fail .OutputBufferTooSmall { needed: expected, available: out.len() }
+    }
+
+    // Raw uncompressed or OpenEXR fallback (packed_len == expected_uncompressed_bytes)
+    if ch.packed_data.len() == expected {
+        let i: u64 = 0u64
+        while i + 4u64 <= expected {
+            out[i] = ch.packed_data[i]
+            out[i + 1u64] = ch.packed_data[i + 1u64]
+            out[i + 2u64] = ch.packed_data[i + 2u64]
+            out[i + 3u64] = ch.packed_data[i + 3u64]
+            i += 4u64
+        }
+        while i < expected {
+            out[i] = ch.packed_data[i]
+            i += 1u64
+        }
+        return ScanlineBlockMeta {
+            y_coordinate: ch.y_coordinate,
+            lines_in_block: ch.lines_in_block,
+            byte_len: expected,
+        }
+    }
+
+    if part.compression == .Rle {
+        if tmp.len() < expected {
+            fail .OutputBufferTooSmall { needed: expected, available: tmp.len() }
+        }
+        let _ = rle_decompress_into(ch.packed_data, mut tmp, expected)?
+        reconstruct_and_interleave(mut tmp, mut out, expected)
+        return ScanlineBlockMeta {
+            y_coordinate: ch.y_coordinate,
+            lines_in_block: ch.lines_in_block,
+            byte_len: expected,
+        }
+    }
+
+    fail .UnsupportedCompression { compression: part.compression.to_raw() }
+}
+
+// ---------------------------------------------------------------------------
+// Reusable High-Performance Scanline Decoder (`NONE`, `RLE`, `ZIPS`, `ZIP`)
+// ---------------------------------------------------------------------------
+
+/// Stateful, reusable OpenEXR 2.0 scanline decoder supporting `NONE`, `RLE`, `ZIPS`, and `ZIP`.
+///
+/// Reuses its internal `ZlibInflater` Huffman tables and scratch buffers across blocks and
+/// across multiple images, performing zero per-block heap allocations after warm-up and
+/// zero copies on `NONE` / uncompressed-fallback blocks.
+pub struct ExrDecoder {
+    priv inflater: ZlibInflater
+    priv tmp: Vec<u8>
+    priv raw: Vec<u8>
+    pub max_decompressed_bytes: u64
+}
+
+/// Create a new `ExrDecoder` with the default `64 MiB` anti-zip-bomb cap.
+pub fn ExrDecoder.new() -> ExrDecoder {
+    ExrDecoder {
+        inflater: ZlibInflater.new(),
+        tmp: Vec.new<u8>(),
+        raw: Vec.new<u8>(),
+        max_decompressed_bytes: DEFAULT_MAX_DECOMPRESSED_BYTES,
+    }
+}
+
+/// Create a new `ExrDecoder` with pre-reserved scratch capacity and custom zip-bomb cap.
+pub fn ExrDecoder.with_limits(initial_scratch: u64, max_decompressed_bytes: u64) -> ExrDecoder {
+    ExrDecoder {
+        inflater: ZlibInflater.new(),
+        tmp: Vec.filled<u8>(initial_scratch, 0u8),
+        raw: Vec.filled<u8>(initial_scratch, 0u8),
+        max_decompressed_bytes,
+    }
+}
+
+/// Configure the maximum decompressed bytes allowed per scanline block (anti-zip-bomb guard).
+pub fn ExrDecoder.set_max_decompressed_bytes(mut dec: ExrDecoder, limit: u64) {
+    dec.max_decompressed_bytes = limit
+}
+
+/// Decode scanline chunk `chunk_idx` in-place, returning a borrowed view valid until the next
+/// decode call on `dec`.
+///
+/// For `NONE` and uncompressed fallback blocks (`packed_len == expected_uncompressed_bytes`),
+/// returns a direct zero-copy slice into `part.data`.
+pub fn ExrDecoder.decode_scanline_block_in_place(
+    mut dec: ExrDecoder,
+    part: PartHeaderView,
+    chunk_idx: u64,
+) -> ScanlineBlockView fails { ExrError } {
+    let ch: ScanlineChunkView = part.scanline_chunk(chunk_idx)?
+    let expected: u64 = ch.expected_uncompressed_bytes
+    if expected > dec.max_decompressed_bytes {
+        fail .ZipBombLimitExceeded { requested: expected, limit: dec.max_decompressed_bytes }
+    }
+
+    // Zero-copy fast path for NONE or OpenEXR incompressible fallback blocks.
+    if ch.packed_data.len() == expected {
+        return ScanlineBlockView {
+            y_coordinate: ch.y_coordinate,
+            lines_in_block: ch.lines_in_block,
+            raw_bytes: ch.packed_data,
+        }
+    }
+
+    if dec.tmp.len() < expected {
+        ensure_vec_u8_len(mut dec.tmp, expected)
+    }
+    if dec.raw.len() < expected {
+        ensure_vec_u8_len(mut dec.raw, expected)
+    }
+
+    let tmp_sl: [u8] = dec.tmp.slice_mut(0u64, expected)
+    let raw_sl: [u8] = dec.raw.slice_mut(0u64, expected)
+
+    match part.compression {
+        .Rle => {
+            let _ = rle_decompress_into(ch.packed_data, mut tmp_sl, expected)?
+            reconstruct_and_interleave(mut tmp_sl, mut raw_sl, expected)
+        },
+        .Zips | .Zip => {
+            let _ = dec.inflater.inflate_zlib_slice(
+                ch.packed_data,
+                mut tmp_sl,
+                expected,
+                dec.max_decompressed_bytes,
+            )?
+            reconstruct_and_interleave(mut tmp_sl, mut raw_sl, expected)
+        },
+        .None => {
+            // Unreachable because scanline_chunk checks packed_len == expected for None.
+            fail .InvalidChunkHeader { offset: ch.file_offset }
+        },
+        .Piz | .Pxr24 | .B44 | .B44a | .Dwaa | .Dwab | .Htj2k256 | .Htj2k32 => {
+            fail .UnsupportedCompression { compression: part.compression.to_raw() }
+        },
+    }
+
+    let out_view: [u8] = dec.raw.view_of()
+    ScanlineBlockView {
+        y_coordinate: ch.y_coordinate,
+        lines_in_block: ch.lines_in_block,
+        raw_bytes: out_view[0u64..expected],
+    }
+}
+
+/// Decode scanline chunk `chunk_idx` directly into caller-owned reusable `dst` buffer
+/// (resized to `expected_uncompressed_bytes` only if smaller).
+pub fn ExrDecoder.decode_scanline_block_into(
+    mut dec: ExrDecoder,
+    part: PartHeaderView,
+    chunk_idx: u64,
+    mut dst: Vec<u8>,
+) -> ScanlineBlockMeta fails { ExrError } {
+    let ch: ScanlineChunkView = part.scanline_chunk(chunk_idx)?
+    let expected: u64 = ch.expected_uncompressed_bytes
+    if expected > dec.max_decompressed_bytes {
+        fail .ZipBombLimitExceeded { requested: expected, limit: dec.max_decompressed_bytes }
+    }
+    if dst.len() < expected {
+        ensure_vec_u8_len(mut dst, expected)
+    }
+    let dst_sl: [u8] = dst.slice_mut(0u64, expected)
+
+    if ch.packed_data.len() == expected {
+        let i: u64 = 0u64
+        while i + 4u64 <= expected {
+            dst_sl[i] = ch.packed_data[i]
+            dst_sl[i + 1u64] = ch.packed_data[i + 1u64]
+            dst_sl[i + 2u64] = ch.packed_data[i + 2u64]
+            dst_sl[i + 3u64] = ch.packed_data[i + 3u64]
+            i += 4u64
+        }
+        while i < expected {
+            dst_sl[i] = ch.packed_data[i]
+            i += 1u64
+        }
+        return ScanlineBlockMeta {
+            y_coordinate: ch.y_coordinate,
+            lines_in_block: ch.lines_in_block,
+            byte_len: expected,
+        }
+    }
+
+    if dec.tmp.len() < expected {
+        ensure_vec_u8_len(mut dec.tmp, expected)
+    }
+    let tmp_sl: [u8] = dec.tmp.slice_mut(0u64, expected)
+
+    match part.compression {
+        .Rle => {
+            let _ = rle_decompress_into(ch.packed_data, mut tmp_sl, expected)?
+            reconstruct_and_interleave(mut tmp_sl, mut dst_sl, expected)
+        },
+        .Zips | .Zip => {
+            let _ = dec.inflater.inflate_zlib_slice(
+                ch.packed_data,
+                mut tmp_sl,
+                expected,
+                dec.max_decompressed_bytes,
+            )?
+            reconstruct_and_interleave(mut tmp_sl, mut dst_sl, expected)
+        },
+        .None => {
+            fail .InvalidChunkHeader { offset: ch.file_offset }
+        },
+        .Piz | .Pxr24 | .B44 | .B44a | .Dwaa | .Dwab | .Htj2k256 | .Htj2k32 => {
+            fail .UnsupportedCompression { compression: part.compression.to_raw() }
+        },
+    }
+
+    ScanlineBlockMeta {
+        y_coordinate: ch.y_coordinate,
+        lines_in_block: ch.lines_in_block,
+        byte_len: expected,
+    }
+}
+
+/// Read one sample value at byte offset `off` and convert it to `f32`.
+@inline(always)
+priv fn read_sample_as_f32(raw: [u8], off: u64, st: SampleType) -> f32 {
+    match st {
+        .Half => f16_to_f32(std.bytes.load_u16_le(raw, off)),
+        .Float => load_f32_le(raw, off),
+        .UInt => std.bytes.load_u32_le(raw, off).to_f32(),
+    }
+}
+
+/// Decode an entire flat scanline part into interleaved `RGBA` `f32` pixels (`width * height * 4`),
+/// writing into reusable `rgba_f32` and returning `(width, height)`.
+///
+/// Maps channels named `"R"`, `"G"`, `"B"`, `"A"` (converting `HALF` -> `f32` via exact IEEE 754
+/// `f16_to_f32`, reading `FLOAT` directly, converting `UINT` -> `f32`). Missing `R`/`G`/`B`
+/// channels default to `0.0f32`; a missing `A` channel defaults to `1.0f32`.
+pub fn ExrDecoder.decode_part_rgba_into(
+    mut dec: ExrDecoder,
+    part: PartHeaderView,
+    mut rgba_f32: Vec<f32>,
+) -> (u64, u64) fails { ExrError } {
+    if part.part_type != .ScanlineImage || part.is_deep || part.has_tiles || part.has_subsampling {
+        fail .UnsupportedFeature
+    }
+    let w: u64 = part.width()
+    let h: u64 = part.height()
+    let total_pixels: u64 = checked_mul_u64(w, h)?
+    let total_floats: u64 = checked_mul_u64(total_pixels, 4u64)?
+    let total_bytes: u64 = checked_mul_u64(total_floats, 4u64)?
+    if total_bytes > dec.max_decompressed_bytes {
+        fail .ZipBombLimitExceeded { requested: total_bytes, limit: dec.max_decompressed_bytes }
+    }
+
+    // Locate R, G, B, A channel byte offsets within a single scanline.
+    let has_r: bool = false
+    let has_g: bool = false
+    let has_b: bool = false
+    let has_a: bool = false
+    let off_r: u64 = 0u64
+    let off_g: u64 = 0u64
+    let off_b: u64 = 0u64
+    let off_a: u64 = 0u64
+    let st_r: SampleType = .Float
+    let st_g: SampleType = .Float
+    let st_b: SampleType = .Float
+    let st_a: SampleType = .Float
+
+    let line_off: u64 = 0u64
+    let cit: ChannelIter = part.channels()
+    loop {
+        let .Some(ch) = cit.next()? else { break }
+        let ch_line_bytes: u64 = checked_mul_u64(w, ch.sample_type.bytes_per_sample())?
+        if slice_eq(ch.name, "R") {
+            has_r = true
+            off_r = line_off
+            st_r = ch.sample_type
+        } else if slice_eq(ch.name, "G") {
+            has_g = true
+            off_g = line_off
+            st_g = ch.sample_type
+        } else if slice_eq(ch.name, "B") {
+            has_b = true
+            off_b = line_off
+            st_b = ch.sample_type
+        } else if slice_eq(ch.name, "A") {
+            has_a = true
+            off_a = line_off
+            st_a = ch.sample_type
+        }
+        line_off = checked_add_u64(line_off, ch_line_bytes)?
+    }
+    let scanline_stride: u64 = line_off
+
+    if rgba_f32.len() < total_floats {
+        ensure_vec_f32_len(mut rgba_f32, total_floats)
+    } else {
+        rgba_f32.truncate(total_floats)
+    }
+
+    let bps_r: u64 = st_r.bytes_per_sample()
+    let bps_g: u64 = st_g.bytes_per_sample()
+    let bps_b: u64 = st_b.bytes_per_sample()
+    let bps_a: u64 = st_a.bytes_per_sample()
+
+    let ci: u64 = 0u64
+    while ci < part.chunk_count {
+        let blk: ScanlineBlockView = dec.decode_scanline_block_in_place(part, ci)?
+        let base_y: u64 = (blk.y_coordinate.to_i64() - part.data_window.y_min.to_i64()).to_u64()
+        let ly: u64 = 0u64
+        while ly < blk.lines_in_block {
+            let y: u64 = base_y + ly
+            let row_byte_off: u64 = ly * scanline_stride
+            let dst_row_off: u64 = (y * w) * 4u64
+            let x: u64 = 0u64
+            while x < w {
+                let dst_px: u64 = dst_row_off + x * 4u64
+                rgba_f32[dst_px] = if has_r {
+                    read_sample_as_f32(blk.raw_bytes, row_byte_off + off_r + x * bps_r, st_r)
+                } else {
+                    0.0f32
+                }
+                rgba_f32[dst_px + 1u64] = if has_g {
+                    read_sample_as_f32(blk.raw_bytes, row_byte_off + off_g + x * bps_g, st_g)
+                } else {
+                    0.0f32
+                }
+                rgba_f32[dst_px + 2u64] = if has_b {
+                    read_sample_as_f32(blk.raw_bytes, row_byte_off + off_b + x * bps_b, st_b)
+                } else {
+                    0.0f32
+                }
+                rgba_f32[dst_px + 3u64] = if has_a {
+                    read_sample_as_f32(blk.raw_bytes, row_byte_off + off_a + x * bps_a, st_a)
+                } else {
+                    1.0f32
+                }
+                x += 1u64
+            }
+            ly += 1u64
+        }
+        ci += 1u64
+    }
+
+    (w, h)
+}

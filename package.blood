@@ -1,0 +1,17 @@
+/// Pure Blood zero-allocation OpenEXR 2.0 HDR (High Dynamic Range Cinema/VFX) image
+/// codec: binary header magic (`0x01312F76`), single-part & multi-part headers, typed
+/// attribute table (`chlist`, `box2i`, `box2f`, `compression`, `lineOrder`, `v2i`/`v2f`,
+/// `v3i`/`v3f`, `m33f`/`m44f`, `float`, `double`, `int`, `string`, `stringvector`,
+/// `chromaticities`, `rational`, `keycode`, `timecode`, `envmap`, `tiledesc`, `preview`,
+/// `bytes`, `custom`), IEEE 754 binary16 `f16` <-> `f32`, chunk offset tables, native
+/// `NONE` / `RLE` / `ZIPS` / `ZIP` scanline decompression & compression (pure-Blood
+/// RFC 1950 zlib + RFC 1951 DEFLATE/INFLATE + Adler-32 + OpenEXR predictor/interleaver),
+/// reusable-buffer streaming decoder, and canonical single-/multi-part writer.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "exr_hdr"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

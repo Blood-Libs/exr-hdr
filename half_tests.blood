@@ -1,0 +1,129 @@
+/// Exhaustive IEEE 754 binary16 (`Half` / `f16` <-> `f32`) test suite.
+namespace exr_hdr
+
+test "half_special_constants_and_predicates" {
+    assert HALF_ZERO.is_zero()
+    assert HALF_ZERO.is_finite()
+    assert !HALF_ZERO.is_sign_negative()
+    assert !HALF_ZERO.is_subnormal()
+    assert !HALF_ZERO.is_nan()
+    assert !HALF_ZERO.is_infinite()
+
+    assert HALF_NEG_ZERO.is_zero()
+    assert HALF_NEG_ZERO.is_finite()
+    assert HALF_NEG_ZERO.is_sign_negative()
+    assert std.f32.to_bits(HALF_NEG_ZERO.to_f32()) == 0x8000_0000u32
+    assert std.f32.to_bits(HALF_ZERO.to_f32()) == 0x0000_0000u32
+
+    assert HALF_ONE.to_f32() == 1.0f32
+    assert HALF_NEG_ONE.to_f32() == -1.0f32
+    assert HALF_MAX.to_f32() == 65504.0f32
+
+    assert HALF_INF.is_infinite()
+    assert !HALF_INF.is_finite()
+    assert !HALF_INF.is_nan()
+    assert std.f32.to_bits(HALF_INF.to_f32()) == 0x7F80_0000u32
+
+    assert HALF_NEG_INF.is_infinite()
+    assert HALF_NEG_INF.is_sign_negative()
+    assert std.f32.to_bits(HALF_NEG_INF.to_f32()) == 0xFF80_0000u32
+
+    assert HALF_NAN.is_nan()
+    assert !HALF_NAN.is_finite()
+    assert !HALF_NAN.is_infinite()
+
+    assert HALF_MIN_SUBNORMAL.is_subnormal()
+    assert !HALF_MIN_POSITIVE.is_subnormal()
+    assert HALF_MIN_POSITIVE.is_finite()
+}
+
+test "half_exact_ieee754_boundary_values" {
+    // Exact powers of two and key IEEE 754 binary16 milestones
+    assert f16_to_f32_bits(0x3C00u16) == 0x3F80_0000u32 // 1.0
+    assert f16_to_f32_bits(0xC000u16) == 0xC000_0000u32 // -2.0
+    assert f16_to_f32_bits(0x7BFFu16) == 0x477F_E000u32 // 65504.0
+    assert f16_to_f32_bits(0x0400u16) == 0x3880_0000u32 // 2^-14 (min normal)
+    assert f16_to_f32_bits(0x03FFu16) == 0x387F_C000u32 // max subnormal (1023 * 2^-24)
+    assert f16_to_f32_bits(0x0001u16) == 0x3380_0000u32 // min subnormal (2^-24)
+    assert f16_to_f32_bits(0x8001u16) == 0xB380_0000u32 // -2^-24
+    assert f16_to_f32_bits(0x3555u16) == 0x3EAA_A000u32 // ~1/3 (0.33325195)
+
+    // Reverse conversions
+    assert f32_to_f16(0.0f32) == 0x0000u16
+    assert f32_bits_to_f16(0x8000_0000u32) == 0x8000u16
+    assert f32_to_f16(1.0f32) == 0x3C00u16
+    assert f32_to_f16(-2.0f32) == 0xC000u16
+    assert f32_to_f16(65504.0f32) == 0x7BFFu16
+    assert f32_to_f16(-65504.0f32) == 0xFBFFu16
+}
+
+test "half_round_to_nearest_even_ties_and_overflow" {
+    // 1.0 (0x3C00, even LSB=0) + half ULP (2^-11 = 0x3A00_0000 -> bits 0x3F80_1000) ties to even (0x3C00)
+    assert f32_bits_to_f16(0x3F80_1000u32) == 0x3C00u16
+    // Just above halfway -> rounds up to 0x3C01
+    assert f32_bits_to_f16(0x3F80_1001u32) == 0x3C01u16
+    // 1.0 + 1 ULP (0x3C01, odd LSB=1) + half ULP (0x3F80_3000) ties to even (0x3C02)
+    assert f32_bits_to_f16(0x3F80_3000u32) == 0x3C02u16
+    // Just below halfway -> stays 0x3C01
+    assert f32_bits_to_f16(0x3F80_2FFFu32) == 0x3C01u16
+
+    // Overflow boundary around 65504.0 .. 65520.0
+    // 65519.996 (0x477F_EFFF): strictly below 65520.0 -> 0x7BFF (65504.0)
+    assert f32_bits_to_f16(0x477F_EFFFu32) == 0x7BFFu16
+    // 65520.0 (0x477F_F000): exact tie between 0x7BFF (odd) and 2^16 (even -> Inf) -> +Inf (0x7C00)
+    assert f32_bits_to_f16(0x477F_F000u32) == 0x7C00u16
+    assert f32_bits_to_f16(0xC77F_F000u32) == 0xFC00u16
+    // Huge finite f32 -> ±Inf
+    assert f32_to_f16(100000.0f32) == 0x7C00u16
+    assert f32_to_f16(-100000.0f32) == 0xFC00u16
+
+    // Underflow boundary around 2^-25 (exp=102, 0x3300_0000)
+    // Exact 2^-25 ties between 0 (even) and 2^-24 (odd) -> +0.0
+    assert f32_bits_to_f16(0x3300_0000u32) == 0x0000u16
+    assert f32_bits_to_f16(0xB300_0000u32) == 0x8000u16
+    // Strictly greater than 2^-25 -> rounds up to min subnormal 0x0001
+    assert f32_bits_to_f16(0x3300_0001u32) == 0x0001u16
+    assert f32_bits_to_f16(0xB300_0001u32) == 0x8001u16
+    // Smaller than 2^-25 -> ±0.0
+    assert f32_bits_to_f16(0x32FF_FFFFu32) == 0x0000u16
+    assert f32_bits_to_f16(0x0000_0001u32) == 0x0000u16
+
+    // Subnormal-to-normal rounding carry: (1023.5 * 2^-24) -> rounds up to 0x0400 (2^-14)
+    // max subnormal 0x03FF has f32 = 0x387F_C000; halfway to 0x0400 (0x3880_0000) is 0x387F_E000
+    assert f32_bits_to_f16(0x387F_DFFFu32) == 0x03FFu16
+    assert f32_bits_to_f16(0x387F_E000u32) == 0x0400u16
+
+    // NaN payload & sign preservation (always quiet, never collapses to Inf)
+    let qnan_pos: u16 = f32_bits_to_f16(0x7F80_0001u32) // signaling NaN with low bit only
+    assert Half.from_bits(qnan_pos).is_nan()
+    assert !Half.from_bits(qnan_pos).is_sign_negative()
+    let qnan_neg: u16 = f32_bits_to_f16(0xFFC0_4000u32)
+    assert Half.from_bits(qnan_neg).is_nan()
+    assert Half.from_bits(qnan_neg).is_sign_negative()
+}
+
+test "half_exhaustive_all_65536_roundtrip_and_monotonicity" {
+    // Exhaustively test every single one of the 65,536 binary16 bit patterns!
+    let prev_pos_f32: u32 = 0u32
+    let h: u32 = 0u32
+    while h < 65_536u32 {
+        let hu: u16 = h.to_u16()
+        let f32_b: u32 = f16_to_f32_bits(hu)
+        let back: u16 = f32_bits_to_f16(f32_b)
+
+        if Half.from_bits(hu).is_nan() {
+            assert Half.from_bits(back).is_nan()
+            assert (back & 0x8000u16) == (hu & 0x8000u16)
+        } else {
+            assert back == hu
+            // Verify strict monotonic ordering across positive finite + +Inf (0x0000..=0x7C00)
+            if h > 0u32 && h <= 0x7C00u32 {
+                assert f32_b > prev_pos_f32
+            }
+            if h <= 0x7C00u32 {
+                prev_pos_f32 = f32_b
+            }
+        }
+        h += 1u32
+    }
+}

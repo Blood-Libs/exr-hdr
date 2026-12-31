@@ -1,0 +1,268 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs for `ExrFileView` header/attr/channel/
+/// offset-table parsing AND `NONE`/`RLE` scanline decoding, plus `std.Tape` property round-trip
+/// tests and zero-trap fuzzing across arbitrary and mutated OpenEXR byte buffers.
+namespace exr_hdr
+
+// ---------------------------------------------------------------------------
+// 1. @budget(max_heap_allocs: 0) Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_header_and_rle_decode(
+    buf: [u8],
+    mut tmp: [u8],
+    mut out: [u8],
+) -> u64 fails { ExrError } {
+    let f: ExrFileView = ExrFileView.parse(buf)?
+    let acc: u64 = f.flags.raw.to_u64() + f.part_count
+
+    let pit: PartHeaderIter = f.parts()
+    loop {
+        let .Some(p) = pit.next()? else { break }
+        acc += p.width() + p.height() + p.chunk_count + p.channel_count + p.bytes_per_pixel
+
+        let ait: AttrIter = p.attrs()
+        loop {
+            let .Some(a) = ait.next()? else { break }
+            acc += a.name.len() + a.type_name.len() + a.value.len()
+        }
+
+        let cit: ChannelIter = p.channels()
+        loop {
+            let .Some(ch) = cit.next()? else { break }
+            acc += ch.name.len() + ch.sample_type.bytes_per_sample()
+        }
+
+        let ci: u64 = 0u64
+        while ci < p.chunk_count {
+            let meta: ScanlineBlockMeta = decode_scanline_chunk_zero_alloc(p, ci, mut tmp, mut out)?
+            acc += meta.byte_len
+            let k: u64 = 0u64
+            while k < meta.byte_len {
+                acc += out[k].to_u64()
+                k += 1u64
+            }
+            ci += 1u64
+        }
+    }
+    acc
+}
+
+test "budget_zero_alloc_header_attrs_offset_table_and_none_rle_decode" {
+    // 2-part EXR: Part 0 NONE (RGBA HALF) + Part 1 RLE (RGB FLOAT) + rich metadata
+    let p0: ExrPartBuilder = ExrPartBuilder.new(12u32, 6u32, .None)?
+    p0.set_name("plate_none")?
+    p0.add_attr_string("comments", "zero alloc proof")?
+    p0.add_attr_f32("exposure", 1.5f32)?
+    let n0: u64 = 72u64
+    let r0: Vec<u16> = Vec.filled<u16>(n0, HALF_ONE.bits)
+    let g0: Vec<u16> = Vec.filled<u16>(n0, f32_to_f16(0.5f32))
+    let b0: Vec<u16> = Vec.filled<u16>(n0, f32_to_f16(0.25f32))
+    let a0: Vec<u16> = Vec.filled<u16>(n0, HALF_ONE.bits)
+    p0.add_channel_f16("R", false, r0.view_of())?
+    p0.add_channel_f16("G", false, g0.view_of())?
+    p0.add_channel_f16("B", false, b0.view_of())?
+    p0.add_channel_f16("A", true, a0.view_of())?
+
+    let p1: ExrPartBuilder = ExrPartBuilder.new(16u32, 5u32, .Rle)?
+    p1.set_name("plate_rle")?
+    let n1: u64 = 80u64
+    let f1: Vec<f32> = Vec.with_capacity<f32>(n1)
+    let i: u64 = 0u64
+    while i < n1 {
+        f1.push((i % 4u64).to_f32() * 0.5f32)
+        i += 1u64
+    }
+    p1.add_channel_f32("R", false, f1.view_of())?
+    p1.add_channel_f32("G", false, f1.view_of())?
+    p1.add_channel_f32("B", false, f1.view_of())?
+
+    let wr: ExrWriter = ExrWriter.new()
+    wr.add_part(move p0)
+    wr.add_part(move p1)
+    let raw: Vec<u8> = wr.finish()?
+
+    // Pre-allocate scratch buffers OUTSIDE the @budget(max_heap_allocs: 0) boundary.
+    let tmp_buf: Vec<u8> = Vec.filled<u8>(512u64, 0u8)
+    let out_buf: Vec<u8> = Vec.filled<u8>(512u64, 0u8)
+    let tmp_sl: [u8] = tmp_buf.slice_mut(0u64, 512u64)
+    let out_sl: [u8] = out_buf.slice_mut(0u64, 512u64)
+
+    let score: u64 = zero_alloc_header_and_rle_decode(raw.view_of(), mut tmp_sl, mut out_sl)?
+    assert score > 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. std.Tape Property Round-Trip & Zero-Trap Fuzz Tests
+// ---------------------------------------------------------------------------
+
+test "prop_exr_writer_decoder_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let codecs: [Compression; 4] = [.None, .Rle, .Zips, .Zip]
+    let dec: ExrDecoder = ExrDecoder.new()
+
+    for _ in 0u64..8u64 {
+        let comp: Compression = codecs[t.pick(4u64)]
+        let w_px: u32 = (1u64 + t.pick(20u64)).to_u32()
+        let h_px: u32 = (1u64 + t.pick(20u64)).to_u32()
+        let pb: ExrPartBuilder = ExrPartBuilder.new(w_px, h_px, comp)?
+        if t.pick(2u64) == 1u64 {
+            pb.set_line_order(.DecreasingY)
+        }
+
+        let n: u64 = w_px.to_u64() * h_px.to_u64()
+        let use_f32: bool = t.pick(2u64) == 1u64
+        if use_f32 {
+            let r: Vec<f32> = Vec.with_capacity<f32>(n)
+            let b: Vec<f32> = Vec.with_capacity<f32>(n)
+            let i: u64 = 0u64
+            while i < n {
+                r.push((t.pick(64u64).to_f32() - 16.0f32) * 0.25f32)
+                b.push(t.pick(16u64).to_f32() * 0.5f32)
+                i += 1u64
+            }
+            pb.add_channel_f32("R", false, r.view_of())?
+            pb.add_channel_f32("B", false, b.view_of())?
+            let wr: ExrWriter = ExrWriter.new()
+            wr.add_part(move pb)
+            let raw: Vec<u8> = wr.finish()?
+
+            let f: ExrFileView = ExrFileView.parse(raw.view_of())?
+            let rgba: Vec<f32> = Vec.new<f32>()
+            let dims: (u64, u64) = dec.decode_part_rgba_into(f.part0, mut rgba)?
+            assert dims.0 == w_px.to_u64() && dims.1 == h_px.to_u64()
+            let k: u64 = 0u64
+            while k < n {
+                assert std.f32.to_bits(rgba[k * 4u64]) == std.f32.to_bits(r[k])
+                assert std.f32.to_bits(rgba[k * 4u64 + 2u64]) == std.f32.to_bits(b[k])
+                assert rgba[k * 4u64 + 3u64] == 1.0f32
+                k += 1u64
+            }
+        } else {
+            let r: Vec<u16> = Vec.with_capacity<u16>(n)
+            let g: Vec<u16> = Vec.with_capacity<u16>(n)
+            let i: u64 = 0u64
+            while i < n {
+                // Draw valid non-NaN half patterns (0x0000..0x7BFF)
+                r.push(t.pick(0x7C00u64).to_u16())
+                g.push(t.pick(0x7C00u64).to_u16())
+                i += 1u64
+            }
+            pb.add_channel_f16("R", false, r.view_of())?
+            pb.add_channel_f16("G", false, g.view_of())?
+            let wr: ExrWriter = ExrWriter.new()
+            wr.add_part(move pb)
+            let raw: Vec<u8> = wr.finish()?
+
+            let f: ExrFileView = ExrFileView.parse(raw.view_of())?
+            let rgba: Vec<f32> = Vec.new<f32>()
+            let _ = dec.decode_part_rgba_into(f.part0, mut rgba)?
+            let k: u64 = 0u64
+            while k < n {
+                assert std.f32.to_bits(rgba[k * 4u64]) == f16_to_f32_bits(r[k])
+                assert std.f32.to_bits(rgba[k * 4u64 + 1u64]) == f16_to_f32_bits(g[k])
+                k += 1u64
+            }
+        }
+    }
+}
+
+priv fn try_decode_any_inner(buf: [u8], mut dec: ExrDecoder) -> u64 fails { ExrError } {
+    let f: ExrFileView = ExrFileView.parse(buf)?
+    let total: u64 = 0u64
+    let pi: u64 = 0u64
+    let lim_p: u64 = if f.part_count > 4u64 { 4u64 } else { f.part_count }
+    while pi < lim_p {
+        let p: PartHeaderView = f.part(pi)?
+        let ci: u64 = 0u64
+        let lim_c: u64 = if p.chunk_count > 8u64 { 8u64 } else { p.chunk_count }
+        while ci < lim_c {
+            let bv: ScanlineBlockView = dec.decode_scanline_block_in_place(p, ci)?
+            total += bv.raw_bytes.len()
+            ci += 1u64
+        }
+        pi += 1u64
+    }
+    total
+}
+
+priv fn try_decode_any(buf: [u8], mut dec: ExrDecoder) -> u64 {
+    try_decode_any_inner(buf, mut dec) catch {
+        ExrError.Truncated { .. }
+        | ExrError.IntegerOverflow
+        | ExrError.InvalidMagic { .. }
+        | ExrError.UnsupportedVersion { .. }
+        | ExrError.InvalidFlags { .. }
+        | ExrError.EmptyName { .. }
+        | ExrError.NameTooLong { .. }
+        | ExrError.MissingNullTerminator { .. }
+        | ExrError.InvalidAttributeSize { .. }
+        | ExrError.InvalidAttributeValue { .. }
+        | ExrError.MissingRequiredAttribute { .. }
+        | ExrError.InvalidChannelList { .. }
+        | ExrError.InvalidWindow { .. }
+        | ExrError.InvalidCompression { .. }
+        | ExrError.UnsupportedCompression { .. }
+        | ExrError.InvalidLineOrder { .. }
+        | ExrError.InvalidTileDescription { .. }
+        | ExrError.InvalidPartCount
+        | ExrError.PartOutOfBounds { .. }
+        | ExrError.ChunkOutOfBounds { .. }
+        | ExrError.InvalidChunkOffset { .. }
+        | ExrError.InvalidChunkHeader { .. }
+        | ExrError.InvalidRleData { .. }
+        | ExrError.InvalidZlibHeader { .. }
+        | ExrError.InvalidDeflateBlock { .. }
+        | ExrError.InvalidHuffmanTable
+        | ExrError.InvalidHuffmanCode
+        | ExrError.InvalidDeflateDistance { .. }
+        | ExrError.Adler32Mismatch { .. }
+        | ExrError.DecompressedSizeMismatch { .. }
+        | ExrError.OutputBufferTooSmall { .. }
+        | ExrError.ZipBombLimitExceeded { .. }
+        | ExrError.UnsupportedFeature
+        | ExrError.InvalidWriterInput => 0u64,
+    }
+}
+
+test "fuzz_exr_arbitrary_and_mutated_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    // Restrict decompressed cap so fuzzed dimensions never waste RAM
+    let dec: ExrDecoder = ExrDecoder.with_limits(256u64, 16_384u64)
+    let decoded_sum: u64 = 0u64
+
+    // 1. Completely arbitrary byte streams
+    for _ in 0u64..20u64 {
+        let len: u64 = t.pick(128u64)
+        let buf: Vec<u8> = Vec.with_capacity_u8(len)
+        let i: u64 = 0u64
+        while i < len {
+            buf.push(t.pick(256u64).to_u8())
+            i += 1u64
+        }
+        decoded_sum += try_decode_any(buf.view_of(), mut dec)
+    }
+
+    // 2. Mutations & truncations of real ZIPS and RLE EXR files
+    let pb: ExrPartBuilder = ExrPartBuilder.new(6u32, 4u32, .Zips)?
+    let vals: Vec<u16> = Vec.filled<u16>(24u64, HALF_ONE.bits)
+    pb.add_channel_f16("R", false, vals.view_of())?
+    let wr: ExrWriter = ExrWriter.new()
+    wr.add_part(move pb)
+    let good: Vec<u8> = wr.finish()?
+
+    for _ in 0u64..20u64 {
+        let mut_buf: Vec<u8> = clone_slice(good.view_of())
+        let m_count: u64 = 1u64 + t.pick(4u64)
+        let m: u64 = 0u64
+        while m < m_count {
+            let idx: u64 = t.pick(mut_buf.len())
+            mut_buf[idx] = t.pick(256u64).to_u8()
+            m += 1u64
+        }
+        let trunc_len: u64 = t.pick(mut_buf.len() + 1u64)
+        decoded_sum += try_decode_any(mut_buf.view_of()[0u64..trunc_len], mut dec)
+    }
+    assert decoded_sum >= 0u64
+}

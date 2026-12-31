@@ -1,0 +1,224 @@
+/// Zero-allocation error taxonomy (`ExrError`) and checked arithmetic / slice helpers
+/// for the `exr_hdr` OpenEXR 2.0 HDR image codec.
+///
+/// Every `ExrError` variant is `@derive(Copy, Eq, Show)` so zero-allocation header/part
+/// views and `@budget(max_heap_allocs: 0)` scanline paths stay completely heap-free on
+/// both success and error paths.
+namespace exr_hdr
+
+/// Mandatory attribute tags reported inside `ExrError.MissingRequiredAttribute`.
+pub const REQ_ATTR_CHANNELS: u8 = 1u8
+pub const REQ_ATTR_COMPRESSION: u8 = 2u8
+pub const REQ_ATTR_DATA_WINDOW: u8 = 3u8
+pub const REQ_ATTR_DISPLAY_WINDOW: u8 = 4u8
+pub const REQ_ATTR_LINE_ORDER: u8 = 5u8
+pub const REQ_ATTR_PIXEL_ASPECT: u8 = 6u8
+pub const REQ_ATTR_SCREEN_CENTER: u8 = 7u8
+pub const REQ_ATTR_SCREEN_WIDTH: u8 = 8u8
+pub const REQ_ATTR_TILES: u8 = 9u8
+pub const REQ_ATTR_NAME: u8 = 10u8
+pub const REQ_ATTR_TYPE: u8 = 11u8
+pub const REQ_ATTR_CHUNK_COUNT: u8 = 12u8
+
+/// All recoverable OpenEXR 2.0 parsing, validation, decompression, and writing errors.
+@derive(Copy, Eq, Show)
+pub enum ExrError {
+    /// Input buffer ended before the required byte count was available.
+    Truncated { pub offset: u64, pub needed: u64, pub available: u64 }
+    /// Checked integer arithmetic overflowed format or `u64` bounds.
+    IntegerOverflow
+    /// 4-byte OpenEXR magic did not equal `[0x76, 0x2F, 0x31, 0x01]` (`0x01312F76` LE).
+    InvalidMagic { pub found: u32 }
+    /// File format version byte was not supported (expected `2`; `1` also accepted on read).
+    UnsupportedVersion { pub version: u8 }
+    /// Version bitfield contained reserved bits or mutually exclusive flag combinations
+    /// (e.g., `TILED` combined with `MULTI_PART` or `NON_IMAGE`).
+    InvalidFlags { pub flags: u32 }
+    /// NUL-terminated identifier was empty where a non-empty name is required.
+    EmptyName { pub offset: u64 }
+    /// NUL-terminated identifier exceeded `31` bytes (or `255` bytes with `FLAG_LONG_NAMES`).
+    NameTooLong { pub offset: u64, pub max_len: u64 }
+    /// Expected NUL byte terminator (`0x00`) was not found before end of slice.
+    MissingNullTerminator { pub offset: u64 }
+    /// Attribute declared a negative or out-of-bounds byte length.
+    InvalidAttributeSize { pub offset: u64, pub size: i32 }
+    /// Attribute payload failed typed decoding or size validation.
+    InvalidAttributeValue { pub offset: u64 }
+    /// Header omitted a mandatory OpenEXR attribute (see `REQ_ATTR_*` tags).
+    MissingRequiredAttribute { pub tag: u8 }
+    /// Channel list (`chlist`) was empty, unsorted, contained duplicates, invalid pixel type,
+    /// invalid `p_linear`, zero sampling, or sampling not dividing `dataWindow`.
+    InvalidChannelList { pub offset: u64 }
+    /// `dataWindow` or `displayWindow` had `max < min`, empty extent, or exceeded bounds.
+    InvalidWindow { pub x_min: i32, pub y_min: i32, pub x_max: i32, pub y_max: i32 }
+    /// Unknown compression enum byte outside OpenEXR 2.0/3.x codes `0..=11`.
+    InvalidCompression { pub raw: u8 }
+    /// Recognized OpenEXR compression method whose pixel codec is not supported by this decoder.
+    UnsupportedCompression { pub compression: u8 }
+    /// Unknown `lineOrder` enum byte (must be `0`, `1`, or `2`).
+    InvalidLineOrder { pub raw: u8 }
+    /// Invalid `tiledesc` attribute (zero tile dimensions or unknown level/rounding mode).
+    InvalidTileDescription { pub offset: u64 }
+    /// Multi-part header table declared zero parts or exceeded supported limits.
+    InvalidPartCount
+    /// Requested part index exceeded the file's part count.
+    PartOutOfBounds { pub part: u64, pub total: u64 }
+    /// Requested chunk index exceeded the part's chunk count.
+    ChunkOutOfBounds { pub chunk: u64, pub total: u64 }
+    /// Chunk offset entry pointed before the end of offset tables or beyond the file length.
+    InvalidChunkOffset { pub offset: u64, pub file_len: u64 }
+    /// Scanline chunk header had mismatched part index, out-of-range Y coordinate,
+    /// negative packed size, or packed size exceeding the uncompressed block size.
+    InvalidChunkHeader { pub offset: u64 }
+    /// OpenEXR RLE stream was truncated, malformed, or overflowed the uncompressed block size.
+    InvalidRleData { pub offset: u64 }
+    /// RFC 1950 zlib header failed CMF/FLG check, used an unsupported method, or requested FDICT.
+    InvalidZlibHeader { pub offset: u64 }
+    /// RFC 1951 DEFLATE block used reserved `BTYPE=3` or mismatched stored-block `LEN`/`NLEN`.
+    InvalidDeflateBlock { pub offset: u64 }
+    /// RFC 1951 dynamic Huffman code-length table failed Kraft or structural validation.
+    InvalidHuffmanTable
+    /// RFC 1951 bitstream encountered an unassigned Huffman code or invalid symbol (`> 285` / `>= 30`).
+    InvalidHuffmanCode
+    /// RFC 1951 LZ77 back-reference distance was `0` or exceeded emitted output bytes.
+    InvalidDeflateDistance { pub distance: u32, pub available: u64 }
+    /// RFC 1950 trailing Adler-32 checksum did not match the decompressed payload.
+    Adler32Mismatch { pub expected: u32, pub actual: u32 }
+    /// Decompressed chunk byte length did not equal the expected uncompressed scanline block size.
+    DecompressedSizeMismatch { pub expected: u64, pub actual: u64 }
+    /// Caller-supplied output buffer was smaller than required.
+    OutputBufferTooSmall { pub needed: u64, pub available: u64 }
+    /// Block or image decompressed size exceeded the configured anti-zip-bomb memory cap.
+    ZipBombLimitExceeded { pub requested: u64, pub limit: u64 }
+    /// Feature parsed in the header (such as tiled/deep blocks or subsampled pixels) is not
+    /// supported by the flat scanline decoder.
+    UnsupportedFeature
+    /// Writer received invalid dimensions, channels, attributes, or pixel payload lengths.
+    InvalidWriterInput
+}
+
+// ---------------------------------------------------------------------------
+// Checked Arithmetic & Zero-Allocation Slice Utilities
+// ---------------------------------------------------------------------------
+
+@inline(always)
+pub fn checked_add_u64(a: u64, b: u64) -> u64 fails { ExrError } {
+    if b > std.u64.MAX - a {
+        fail .IntegerOverflow
+    }
+    a + b
+}
+
+@inline(always)
+pub fn checked_mul_u64(a: u64, b: u64) -> u64 fails { ExrError } {
+    if a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    if a > std.u64.MAX / b {
+        fail .IntegerOverflow
+    }
+    a * b
+}
+
+/// Ceiling division `ceil(n / d)` for positive `d`, overflow-safe for all `u64`.
+@inline(always)
+pub fn div_ceil_u64(n: u64, d: u64) -> u64 {
+    if n == 0u64 {
+        return 0u64
+    }
+    ((n - 1u64) / d) + 1u64
+}
+
+/// OpenEXR mathematical positive modulo `mod_p(x, y)` for `y > 0`.
+@inline(always)
+pub fn mod_p_i32(x: i32, y: i32) -> i32 {
+    let r: i32 = x % y
+    if r < 0i32 { r + y } else { r }
+}
+
+/// Zero-allocation exact byte slice equality.
+@inline(always)
+pub fn slice_eq(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Zero-allocation lexicographical unsigned-byte comparison (`-1`, `0`, `+1`).
+@inline(always)
+pub fn slice_cmp(a: [u8], b: [u8]) -> i32 {
+    let na: u64 = a.len()
+    let nb: u64 = b.len()
+    let lim: u64 = if na < nb { na } else { nb }
+    let i: u64 = 0u64
+    while i < lim {
+        if a[i] < b[i] {
+            return -1i32
+        }
+        if a[i] > b[i] {
+            return 1i32
+        }
+        i += 1u64
+    }
+    if na < nb {
+        -1i32
+    } else if na > nb {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+/// True if slice `s` contains a NUL byte (`0x00`).
+@inline(always)
+pub fn slice_has_nul(s: [u8]) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    while i < n {
+        if s[i] == 0u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Read an IEEE 754 `f32` little-endian at `offset` (caller guarantees `offset + 4 <= data.len()`).
+@inline(always)
+pub fn load_f32_le(data: [u8], offset: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(data, offset))
+}
+
+/// Read an IEEE 754 `f64` little-endian at `offset` (caller guarantees `offset + 8 <= data.len()`).
+@inline(always)
+pub fn load_f64_le(data: [u8], offset: u64) -> f64 {
+    std.f64.from_bits(std.bytes.load_u64_le(data, offset))
+}
+
+/// Grow `v` with zero bytes until `v.len() >= target` (no-op if already large enough).
+@inline(always)
+pub fn ensure_vec_u8_len(mut v: Vec<u8>, target: u64) {
+    if target > v.len() {
+        v.resize_u8(target, 0u8)
+    }
+}
+
+/// Grow `v` with `0.0f32` until `v.len() >= target` (no-op if already large enough).
+@inline(always)
+pub fn ensure_vec_f32_len(mut v: Vec<f32>, target: u64) {
+    if v.len() < target {
+        v.reserve(target - v.len())
+        while v.len() < target {
+            v.push(0.0f32)
+        }
+    }
+}

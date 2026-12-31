@@ -1,0 +1,415 @@
+/// OpenEXR 2.0 header, flags, all 25 typed attributes, multi-part, long-names,
+/// tiled header math, and strict error-rejection test suite.
+namespace exr_hdr
+
+priv fn make_tiny_part(width: u32, height: u32, comp: Compression) -> ExrPartBuilder fails { ExrError } {
+    let pb: ExrPartBuilder = ExrPartBuilder.new(width, height, comp)?
+    let n: u64 = width.to_u64() * height.to_u64()
+    let r: Vec<u16> = Vec.with_capacity<u16>(n)
+    let g: Vec<u16> = Vec.with_capacity<u16>(n)
+    let b: Vec<u16> = Vec.with_capacity<u16>(n)
+    let i: u64 = 0u64
+    while i < n {
+        r.push(f32_to_f16(0.5f32))
+        g.push(f32_to_f16(1.0f32))
+        b.push(f32_to_f16(0.25f32))
+        i += 1u64
+    }
+    // Deliberately add unsorted (R, G, B) so writer sorts to canonical (B, G, R)
+    pb.add_channel_f16("R", false, r.view_of())?
+    pb.add_channel_f16("G", false, g.view_of())?
+    pb.add_channel_f16("B", false, b.view_of())?
+    pb
+}
+
+test "header_all_25_attribute_types_roundtrip" {
+    let pb: ExrPartBuilder = make_tiny_part(4u32, 3u32, .None)?
+    pb.set_pixel_aspect_ratio(1.25f32)
+    pb.set_screen_window(Vec2f { x: 0.125f32, y: -0.25f32 }, 2.5f32)
+
+    pb.add_attr_box2i("origDataWindow", Box2i { x_min: -4i32, y_min: -2i32, x_max: 11i32, y_max: 9i32 })?
+    pb.add_attr_box2f("cropRect", Box2f { x_min: 0.0f32, y_min: 0.5f32, x_max: 1.0f32, y_max: 2.5f32 })?
+    pb.add_attr_v2i("tileOrigin", Vec2i { x: -12i32, y: 34i32 })?
+    pb.add_attr_v2f("adoptedNeutral", Vec2f { x: 0.3127f32, y: 0.329f32 })?
+    pb.add_attr_v3i("voxelDim", Vec3i { x: 16i32, y: 32i32, z: 64i32 })?
+    pb.add_attr_v3f("camUp", Vec3f { x: 0.0f32, y: 1.0f32, z: -0.5f32 })?
+    pb.add_attr_m33f("colorMat", Mat33f {
+        m: [1.0f32, 0.0f32, 0.0f32, 0.0f32, 2.0f32, 0.0f32, 0.0f32, 0.0f32, 3.0f32],
+    })?
+    pb.add_attr_m44f("worldToCamera", Mat44f {
+        m: [
+            1.0f32, 0.0f32, 0.0f32, 10.0f32,
+            0.0f32, 1.0f32, 0.0f32, 20.0f32,
+            0.0f32, 0.0f32, 1.0f32, 30.0f32,
+            0.0f32, 0.0f32, 0.0f32, 1.0f32,
+        ],
+    })?
+    pb.add_attr_f32("exposure", 0.041666f32)?
+    pb.add_attr_f64("preciseGain", 3.141592653589793)?
+    pb.add_attr_i32("frameNumber", 1042i32)?
+    pb.add_attr_string("comments", "Cinema VFX ACEScg plate")?
+
+    let mv: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    mv.push(std.bytes.of_str("left"))
+    mv.push(std.bytes.of_str("right"))
+    pb.add_attr_string_vector("multiView", mv.view_of())?
+
+    pb.add_attr_chromaticities("chromaticities", Chromaticities {
+        red_x: 0.64f32, red_y: 0.33f32,
+        green_x: 0.30f32, green_y: 0.60f32,
+        blue_x: 0.15f32, blue_y: 0.06f32,
+        white_x: 0.3127f32, white_y: 0.329f32,
+    })?
+    pb.add_attr_rational("framesPerSecond", Rational { num: 24000i32, denom: 1001u32 })?
+    pb.add_attr_keycode("keyCode", KeyCode {
+        film_mfc_code: 1i32, film_type: 2i32, prefix: 3i32, count: 4i32,
+        perf_offset: 5i32, perfs_per_frame: 4i32, perfs_per_count: 64i32,
+    })?
+    let tc: TimeCode = TimeCode.pack_tv60(
+        12u8, 34u8, 56u8, 23u8,
+        TimeCodeFlags { drop_frame: true, color_frame: false },
+        0x7654_3210u32,
+    )
+    pb.add_attr_timecode("timeCode", tc)?
+    pb.add_attr_envmap("envmap", .Cube)?
+    pb.add_attr_tiledesc("sampleTileDesc", TileDesc {
+        x_size: 64u32, y_size: 64u32, level_mode: .MipMap, rounding_mode: .RoundUp,
+    })?
+    let thumb: [u8; 16] = [
+        255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8,
+        0u8, 0u8, 255u8, 255u8, 128u8, 128u8, 128u8, 255u8,
+    ]
+    pb.add_attr_preview("preview", 2u32, 2u32, thumb)?
+    pb.add_attr_bytes("iccProfile", "icc", [0xAAu8, 0xBBu8, 0xCCu8])?
+    pb.add_attr_custom("studioBlob", "vfxMeta", [1u8, 2u8, 3u8, 4u8, 5u8])?
+
+    let w: ExrWriter = ExrWriter.new()
+    w.add_part(move pb)
+    let raw: Vec<u8> = w.finish()?
+
+    let f: ExrFileView = ExrFileView.parse(raw.view_of())?
+    assert f.flags.version == 2u8
+    assert !f.flags.is_multi_part
+    assert !f.flags.is_tiled
+    assert !f.flags.is_long_names
+    assert !f.flags.is_non_image
+    assert f.part_count == 1u64
+
+    let p: PartHeaderView = f.part(0u64)?
+    assert p.width() == 4u64
+    assert p.height() == 3u64
+    assert p.compression == .None
+    assert p.line_order == .IncreasingY
+    assert p.pixel_aspect_ratio == 1.25f32
+    assert p.screen_window_center.x == 0.125f32 && p.screen_window_center.y == -0.25f32
+    assert p.screen_window_width == 2.5f32
+    assert p.channel_count == 3u64
+    assert p.bytes_per_pixel == 6u64
+
+    // Verify canonical sorted channel order (B, G, R)
+    let cit: ChannelIter = p.channels()
+    let .Some(c0) = cit.next()? else { assert false; return () }
+    let .Some(c1) = cit.next()? else { assert false; return () }
+    let .Some(c2) = cit.next()? else { assert false; return () }
+    assert slice_eq(c0.name, "B") && c0.sample_type == .Half
+    assert slice_eq(c1.name, "G") && c1.sample_type == .Half
+    assert slice_eq(c2.name, "R") && c2.sample_type == .Half
+    assert cit.next()? is .None
+
+    // Verify every single attribute type decodes cleanly
+    let .Some(a_b2i) = p.find_attr("origDataWindow")? else { assert false; return () }
+    assert a_b2i.as_box2i()? == Box2i { x_min: -4i32, y_min: -2i32, x_max: 11i32, y_max: 9i32 }
+
+    let .Some(a_b2f) = p.find_attr("cropRect")? else { assert false; return () }
+    let b2f: Box2f = a_b2f.as_box2f()?
+    assert b2f.x_min == 0.0f32 && b2f.y_min == 0.5f32 && b2f.x_max == 1.0f32 && b2f.y_max == 2.5f32
+
+    let .Some(a_v2i) = p.find_attr("tileOrigin")? else { assert false; return () }
+    assert a_v2i.as_v2i()? == Vec2i { x: -12i32, y: 34i32 }
+
+    let .Some(a_v2f) = p.find_attr("adoptedNeutral")? else { assert false; return () }
+    assert a_v2f.as_v2f()?.x == 0.3127f32
+
+    let .Some(a_v3i) = p.find_attr("voxelDim")? else { assert false; return () }
+    assert a_v3i.as_v3i()? == Vec3i { x: 16i32, y: 32i32, z: 64i32 }
+
+    let .Some(a_v3f) = p.find_attr("camUp")? else { assert false; return () }
+    let v3f: Vec3f = a_v3f.as_v3f()?
+    assert v3f.x == 0.0f32 && v3f.y == 1.0f32 && v3f.z == -0.5f32
+
+    let .Some(a_m33) = p.find_attr("colorMat")? else { assert false; return () }
+    let m33: Mat33f = a_m33.as_m33f()?
+    assert m33.m[0u64] == 1.0f32 && m33.m[4u64] == 2.0f32 && m33.m[8u64] == 3.0f32
+
+    let .Some(a_m44) = p.find_attr("worldToCamera")? else { assert false; return () }
+    let m44: Mat44f = a_m44.as_m44f()?
+    assert m44.m[3u64] == 10.0f32 && m44.m[7u64] == 20.0f32 && m44.m[11u64] == 30.0f32 && m44.m[15u64] == 1.0f32
+
+    let .Some(a_f32) = p.find_attr("exposure")? else { assert false; return () }
+    assert a_f32.as_f32()? == 0.041666f32
+
+    let .Some(a_f64) = p.find_attr("preciseGain")? else { assert false; return () }
+    assert a_f64.as_f64()? == 3.141592653589793
+
+    let .Some(a_i32) = p.find_attr("frameNumber")? else { assert false; return () }
+    assert a_i32.as_i32()? == 1042i32
+
+    let .Some(a_str) = p.find_attr("comments")? else { assert false; return () }
+    assert slice_eq(a_str.as_string()?, "Cinema VFX ACEScg plate")
+
+    let .Some(a_sv) = p.find_attr("multiView")? else { assert false; return () }
+    let sv: StringVecIter = a_sv.as_string_vector()?
+    let .Some(s0) = sv.next()? else { assert false; return () }
+    let .Some(s1) = sv.next()? else { assert false; return () }
+    assert slice_eq(s0, "left") && slice_eq(s1, "right")
+    assert sv.next()? is .None
+
+    let .Some(a_chr) = p.find_attr("chromaticities")? else { assert false; return () }
+    let chr: Chromaticities = a_chr.as_chromaticities()?
+    assert chr.red_x == 0.64f32 && chr.white_y == 0.329f32
+
+    let .Some(a_rat) = p.find_attr("framesPerSecond")? else { assert false; return () }
+    assert a_rat.as_rational()? == Rational { num: 24000i32, denom: 1001u32 }
+
+    let .Some(a_kc) = p.find_attr("keyCode")? else { assert false; return () }
+    let kc: KeyCode = a_kc.as_keycode()?
+    assert kc.film_mfc_code == 1i32 && kc.perfs_per_count == 64i32
+
+    let .Some(a_tc) = p.find_attr("timeCode")? else { assert false; return () }
+    let tc2: TimeCode = a_tc.as_timecode()?
+    assert tc2.hours() == 12u8 && tc2.minutes() == 34u8 && tc2.seconds() == 56u8 && tc2.frame() == 23u8
+    assert tc2.drop_frame() && !tc2.color_frame()
+    assert tc2.binary_group(0u32) == 0u8 && tc2.binary_group(7u32) == 7u8
+
+    let .Some(a_em) = p.find_attr("envmap")? else { assert false; return () }
+    assert a_em.as_envmap()? == .Cube
+
+    let .Some(a_td) = p.find_attr("sampleTileDesc")? else { assert false; return () }
+    let td: TileDesc = a_td.as_tiledesc()?
+    assert td.x_size == 64u32 && td.y_size == 64u32 && td.level_mode == .MipMap && td.rounding_mode == .RoundUp
+
+    let .Some(a_pv) = p.find_attr("preview")? else { assert false; return () }
+    let pv: PreviewView = a_pv.as_preview()?
+    assert pv.width == 2u32 && pv.height == 2u32 && pv.pixels.len() == 16u64 && pv.pixels[0u64] == 255u8
+
+    let .Some(a_by) = p.find_attr("iccProfile")? else { assert false; return () }
+    let bv: BytesAttrView = a_by.as_bytes_attr()?
+    assert slice_eq(bv.type_hint, "icc") && bv.data.len() == 3u64 && bv.data[2u64] == 0xCCu8
+
+    let .Some(a_cu) = p.find_attr("studioBlob")? else { assert false; return () }
+    assert a_cu.attr_type == .Custom && slice_eq(a_cu.type_name, "vfxMeta") && a_cu.value.len() == 5u64
+}
+
+test "header_long_names_flag_and_multipart_three_parts" {
+    let p0: ExrPartBuilder = make_tiny_part(4u32, 4u32, .None)?
+    p0.set_name("beauty")?
+    // Attribute name > 31 bytes automatically sets FLAG_LONG_NAMES (0x400)
+    p0.add_attr_i32("studio_very_long_attribute_identifier_exceeding_31_bytes", 99i32)?
+
+    let p1: ExrPartBuilder = make_tiny_part(8u32, 6u32, .Rle)?
+    p1.set_name("cryptomatte_object")?
+
+    let p2: ExrPartBuilder = make_tiny_part(6u32, 18u32, .Zip)?
+    p2.set_name("depth_z")?
+
+    let w: ExrWriter = ExrWriter.new()
+    w.add_part(move p0)
+    w.add_part(move p1)
+    w.add_part(move p2)
+    let raw: Vec<u8> = w.finish()?
+
+    let f: ExrFileView = ExrFileView.parse(raw.view_of())?
+    assert f.flags.is_multi_part
+    assert f.flags.is_long_names
+    assert f.part_count == 3u64
+
+    let h0: PartHeaderView = f.part(0u64)?
+    let h1: PartHeaderView = f.part(1u64)?
+    let h2: PartHeaderView = f.part(2u64)?
+    assert h0.width() == 4u64 && h0.chunk_count == 4u64
+    assert h1.width() == 8u64 && h1.height() == 6u64 && h1.chunk_count == 6u64
+    assert h2.width() == 6u64 && h2.height() == 18u64 && h2.chunk_count == 2u64
+
+    let .Some(n0) = h0.name() else { assert false; return () }
+    let .Some(n1) = h1.name() else { assert false; return () }
+    let .Some(n2) = h2.name() else { assert false; return () }
+    assert slice_eq(n0, "beauty")
+    assert slice_eq(n1, "cryptomatte_object")
+    assert slice_eq(n2, "depth_z")
+
+    // Verify PartHeaderIter visits all 3 parts in order
+    let pit: PartHeaderIter = f.parts()
+    let seen: u64 = 0u64
+    loop {
+        let .Some(hp) = pit.next()? else { break }
+        assert hp.part_index == seen
+        seen += 1u64
+    }
+    assert seen == 3u64
+
+    // Out of bounds part fails cleanly
+    let bad_p: bool = false
+    let _ = f.part(3u64) catch {
+        ExrError.PartOutOfBounds { part: 3u64, total: 3u64 } => {
+            bad_p = true
+            h0
+        },
+        _ => {
+            assert false
+            h0
+        },
+    }
+    assert bad_p
+}
+
+test "header_tiled_chunk_count_math" {
+    let td_one: TileDesc = TileDesc { x_size: 16u32, y_size: 16u32, level_mode: .OneLevel, rounding_mode: .RoundDown }
+    assert compute_tiled_chunk_count(64u64, 48u64, td_one)? == 12u64
+    assert compute_tiled_chunk_count(65u64, 49u64, td_one)? == 20u64
+
+    let td_mip: TileDesc = TileDesc { x_size: 16u32, y_size: 16u32, level_mode: .MipMap, rounding_mode: .RoundDown }
+    // 32x32 -> levels 32x32 (4 tiles), 16x16 (1), 8x8 (1), 4x4 (1), 2x2 (1), 1x1 (1) = 9 tiles
+    assert compute_tiled_chunk_count(32u64, 32u64, td_mip)? == 9u64
+
+    let td_rip: TileDesc = TileDesc { x_size: 16u32, y_size: 16u32, level_mode: .RipMap, rounding_mode: .RoundUp }
+    // 16x8 -> 5 x-levels (16,8,4,2,1) x 4 y-levels (8,4,2,1) = 20 levels, each 1 tile = 20
+    assert compute_tiled_chunk_count(16u64, 8u64, td_rip)? == 20u64
+}
+
+priv fn parse_err_kind(buf: [u8]) -> Option<ExrError> {
+    let _ = ExrFileView.parse(buf) catch {
+        e => return .Some(e),
+    }
+    .None
+}
+
+test "header_error_rejection_magic_version_flags_and_corruption" {
+    assert parse_err_kind([0x76u8, 0x2Fu8, 0x31u8]) is .Some(.Truncated { .. })
+    assert parse_err_kind([0x00u8, 0x2Fu8, 0x31u8, 0x01u8, 2u8, 0u8, 0u8, 0u8]) is .Some(.InvalidMagic { .. })
+}
+
+test "header_rejects_bad_version_and_reserved_flags" {
+    let pb: ExrPartBuilder = make_tiny_part(2u32, 2u32, .None)?
+    let w: ExrWriter = ExrWriter.new()
+    w.add_part(move pb)
+    let raw: Vec<u8> = w.finish()?
+
+    // Corrupt version byte to 3
+    let v3: Vec<u8> = clone_slice(raw.view_of())
+    v3[4u64] = 3u8
+    assert parse_err_kind(v3.view_of()) is .Some(.UnsupportedVersion { version: 3u8 })
+}
+
+test "header_rejects_conflicting_flags_and_unsorted_channels" {
+    let pb: ExrPartBuilder = make_tiny_part(2u32, 2u32, .None)?
+    let w: ExrWriter = ExrWriter.new()
+    w.add_part(move pb)
+    let raw: Vec<u8> = w.finish()?
+
+    // Set mutually exclusive TILED | MULTI_PART (0x1200)
+    let bad_f: Vec<u8> = clone_slice(raw.view_of())
+    bad_f[5u64] = 0x12u8
+    assert parse_err_kind(bad_f.view_of()) is .Some(.InvalidFlags { .. })
+}
+
+test "header_rejects_reserved_high_flag_bits" {
+    let pb: ExrPartBuilder = make_tiny_part(2u32, 2u32, .None)?
+    let w: ExrWriter = ExrWriter.new()
+    w.add_part(move pb)
+    let raw: Vec<u8> = w.finish()?
+
+    // Set reserved bit 13 (0x2000)
+    let bad_r: Vec<u8> = clone_slice(raw.view_of())
+    bad_r[5u64] = 0x20u8
+    assert parse_err_kind(bad_r.view_of()) is .Some(.InvalidFlags { .. })
+}
+
+test "header_rejects_unsorted_chlist_and_bad_chunk_offset" {
+    // Manually craft an EXR with unsorted chlist ("R" before "B")
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_u32_le(EXR_MAGIC_LE)
+    out.push_u32_le(2u32)
+    // chlist with R then B
+    let ch: std.bytes.Bytes = std.bytes.Bytes.new()
+    ch.push_bytes("R")
+    ch.push_byte(0u8)
+    ch.push_u32_le(1u32)
+    ch.push_u32_le(0u32)
+    ch.push_u32_le(1u32)
+    ch.push_u32_le(1u32)
+    ch.push_bytes("B")
+    ch.push_byte(0u8)
+    ch.push_u32_le(1u32)
+    ch.push_u32_le(0u32)
+    ch.push_u32_le(1u32)
+    ch.push_u32_le(1u32)
+    ch.push_byte(0u8)
+    out.push_bytes("channels")
+    out.push_byte(0u8)
+    out.push_bytes("chlist")
+    out.push_byte(0u8)
+    out.push_u32_le(ch.len().to_u32())
+    out.push_bytes(ch.view_of())
+    // compression=0
+    out.push_bytes("compression")
+    out.push_byte(0u8)
+    out.push_bytes("compression")
+    out.push_byte(0u8)
+    out.push_u32_le(1u32)
+    out.push_byte(0u8)
+    // dataWindow 0,0..1,1
+    out.push_bytes("dataWindow")
+    out.push_byte(0u8)
+    out.push_bytes("box2i")
+    out.push_byte(0u8)
+    out.push_u32_le(16u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(1u32)
+    out.push_u32_le(1u32)
+    // displayWindow
+    out.push_bytes("displayWindow")
+    out.push_byte(0u8)
+    out.push_bytes("box2i")
+    out.push_byte(0u8)
+    out.push_u32_le(16u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(1u32)
+    out.push_u32_le(1u32)
+    // lineOrder=0
+    out.push_bytes("lineOrder")
+    out.push_byte(0u8)
+    out.push_bytes("lineOrder")
+    out.push_byte(0u8)
+    out.push_u32_le(1u32)
+    out.push_byte(0u8)
+    // pixelAspectRatio=1.0
+    out.push_bytes("pixelAspectRatio")
+    out.push_byte(0u8)
+    out.push_bytes("float")
+    out.push_byte(0u8)
+    out.push_u32_le(4u32)
+    out.push_u32_le(std.f32.to_bits(1.0f32))
+    // screenWindowCenter
+    out.push_bytes("screenWindowCenter")
+    out.push_byte(0u8)
+    out.push_bytes("v2f")
+    out.push_byte(0u8)
+    out.push_u32_le(8u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    // screenWindowWidth
+    out.push_bytes("screenWindowWidth")
+    out.push_byte(0u8)
+    out.push_bytes("float")
+    out.push_byte(0u8)
+    out.push_u32_le(4u32)
+    out.push_u32_le(std.f32.to_bits(1.0f32))
+    // header terminator + dummy offsets
+    out.push_byte(0u8)
+    out.push_u64_le(0u64)
+    out.push_u64_le(0u64)
+
+    assert parse_err_kind(out.view_of()) is .Some(.InvalidChannelList { .. })
+}

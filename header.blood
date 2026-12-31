@@ -1,0 +1,1968 @@
+/// Zero-allocation OpenEXR 2.0 binary file, header, typed attribute table, channel list,
+/// and chunk offset table parser (`ExrFileView`, `PartHeaderView`, `AttrIter`, `ChannelIter`).
+///
+/// Every view and iterator type in this module is `@derive(Copy)` and performs **0 heap
+/// allocations** (proven by `@budget(max_heap_allocs: 0)` in `property_tests.blood`).
+namespace exr_hdr
+
+// ---------------------------------------------------------------------------
+// OpenEXR 2.0 Magic, Version & Flag Constants
+// ---------------------------------------------------------------------------
+
+/// OpenEXR 4-byte magic identifier `[0x76, 0x2F, 0x31, 0x01]` (`0x01312F76` LE).
+pub const EXR_MAGIC_LE: u32 = 0x0131_2F76u32
+/// Current OpenEXR binary format version (`2`).
+pub const EXR_VERSION_2: u8 = 2u8
+
+/// Bit 9 (`0x0200`): single-part tiled image. Mutually exclusive with `NON_IMAGE` and `MULTI_PART`.
+pub const FLAG_TILED: u32 = 0x0000_0200u32
+/// Bit 10 (`0x0400`): attribute/type/channel names may exceed 31 bytes (up to 255 bytes).
+pub const FLAG_LONG_NAMES: u32 = 0x0000_0400u32
+/// Bit 11 (`0x0800`): file contains deep (`NON_IMAGE`) scanline or tiled data.
+pub const FLAG_NON_IMAGE: u32 = 0x0000_0800u32
+/// Bit 12 (`0x1000`): multi-part file (multiple headers terminated by an extra `0x00` byte).
+pub const FLAG_MULTI_PART: u32 = 0x0000_1000u32
+
+/// Mask of all valid OpenEXR 2.0 feature flag bits (bits 9..=12).
+priv const VALID_FLAGS_MASK: u32 = FLAG_TILED | FLAG_LONG_NAMES | FLAG_NON_IMAGE | FLAG_MULTI_PART
+/// Maximum byte length of a short NUL-terminated identifier (OpenEXR 1.x / default).
+pub const SHORT_NAME_MAX: u64 = 31u64
+/// Maximum byte length of a long NUL-terminated identifier (`FLAG_LONG_NAMES` set).
+pub const LONG_NAME_MAX: u64 = 255u64
+/// Maximum absolute coordinate magnitude accepted for `box2i` windows (matches OpenEXR/exrs).
+priv const MAX_WINDOW_COORD: i64 = 1_073_741_823i64 // i32::MAX / 2
+
+// ---------------------------------------------------------------------------
+// Core OpenEXR Enums & Value Types
+// ---------------------------------------------------------------------------
+
+/// Decoded OpenEXR 2.0 version byte and feature bitflags.
+@derive(Copy, Eq, Show)
+pub struct ExrHeaderFlags {
+    pub version: u8
+    pub is_tiled: bool
+    pub is_long_names: bool
+    pub is_non_image: bool
+    pub is_multi_part: bool
+    pub raw: u32
+}
+
+/// Encode `ExrHeaderFlags` into the wire `u32` little-endian version/flags field.
+@inline(always)
+pub fn ExrHeaderFlags.to_raw(f: ExrHeaderFlags) -> u32 {
+    let v: u32 = f.version.to_u32()
+    let b0: u32 = if f.is_tiled { FLAG_TILED } else { 0u32 }
+    let b1: u32 = if f.is_long_names { FLAG_LONG_NAMES } else { 0u32 }
+    let b2: u32 = if f.is_non_image { FLAG_NON_IMAGE } else { 0u32 }
+    let b3: u32 = if f.is_multi_part { FLAG_MULTI_PART } else { 0u32 }
+    v | b0 | b1 | b2 | b3
+}
+
+/// Per-channel sample storage type (`chlist` pixel_type `i32`).
+@derive(Copy, Eq, Show)
+pub enum SampleType {
+    /// 32-bit unsigned integer (`0`).
+    UInt
+    /// IEEE 754 binary16 half-precision float (`1`).
+    Half
+    /// IEEE 754 binary32 single-precision float (`2`).
+    Float
+}
+
+@inline(always)
+pub fn SampleType.from_raw(raw: i32) -> Option<SampleType> {
+    if raw == 0i32 {
+        .Some(.UInt)
+    } else if raw == 1i32 {
+        .Some(.Half)
+    } else if raw == 2i32 {
+        .Some(.Float)
+    } else {
+        .None
+    }
+}
+
+@inline(always)
+pub fn SampleType.to_raw(s: SampleType) -> i32 {
+    match s {
+        .UInt => 0i32,
+        .Half => 1i32,
+        .Float => 2i32,
+    }
+}
+
+@inline(always)
+pub fn SampleType.bytes_per_sample(s: SampleType) -> u64 {
+    match s {
+        .UInt => 4u64,
+        .Half => 2u64,
+        .Float => 4u64,
+    }
+}
+
+/// OpenEXR compression algorithm (`compression` attribute `u8`).
+///
+/// Native pure-Blood encode and decode codecs are implemented for `None`, `Rle`, `Zips`,
+/// and `Zip`. `Piz`, `Pxr24`, `B44`, `B44a`, `Dwaa`, `Dwab`, `Htj2k256`, and `Htj2k32`
+/// are parsed and validated at the header/offset-table level and report
+/// `ExrError.UnsupportedCompression` when scanline pixel decoding is attempted.
+@derive(Copy, Eq, Show)
+pub enum Compression {
+    None
+    Rle
+    Zips
+    Zip
+    Piz
+    Pxr24
+    B44
+    B44a
+    Dwaa
+    Dwab
+    Htj2k256
+    Htj2k32
+}
+
+@inline(always)
+pub fn Compression.from_raw(raw: u8) -> Option<Compression> {
+    if raw == 0u8 {
+        .Some(.None)
+    } else if raw == 1u8 {
+        .Some(.Rle)
+    } else if raw == 2u8 {
+        .Some(.Zips)
+    } else if raw == 3u8 {
+        .Some(.Zip)
+    } else if raw == 4u8 {
+        .Some(.Piz)
+    } else if raw == 5u8 {
+        .Some(.Pxr24)
+    } else if raw == 6u8 {
+        .Some(.B44)
+    } else if raw == 7u8 {
+        .Some(.B44a)
+    } else if raw == 8u8 {
+        .Some(.Dwaa)
+    } else if raw == 9u8 {
+        .Some(.Dwab)
+    } else if raw == 10u8 {
+        .Some(.Htj2k256)
+    } else if raw == 11u8 {
+        .Some(.Htj2k32)
+    } else {
+        .None
+    }
+}
+
+@inline(always)
+pub fn Compression.to_raw(c: Compression) -> u8 {
+    match c {
+        .None => 0u8,
+        .Rle => 1u8,
+        .Zips => 2u8,
+        .Zip => 3u8,
+        .Piz => 4u8,
+        .Pxr24 => 5u8,
+        .B44 => 6u8,
+        .B44a => 7u8,
+        .Dwaa => 8u8,
+        .Dwab => 9u8,
+        .Htj2k256 => 10u8,
+        .Htj2k32 => 11u8,
+    }
+}
+
+/// Number of scanlines grouped into each scanline block for this compression codec.
+@inline(always)
+pub fn Compression.scan_lines_per_block(c: Compression) -> u64 {
+    match c {
+        .None | .Rle | .Zips => 1u64,
+        .Zip | .Pxr24 => 16u64,
+        .Piz | .B44 | .B44a | .Dwaa | .Htj2k32 => 32u64,
+        .Dwab | .Htj2k256 => 256u64,
+    }
+}
+
+/// True if this compression mode has a native pure-Blood pixel codec in `exr_hdr`.
+@inline(always)
+pub fn Compression.is_native_supported(c: Compression) -> bool {
+    match c {
+        .None | .Rle | .Zips | .Zip => true,
+        .Piz | .Pxr24 | .B44 | .B44a | .Dwaa | .Dwab | .Htj2k256 | .Htj2k32 => false,
+    }
+}
+
+/// OpenEXR scanline / tile chunk ordering (`lineOrder` attribute `u8`).
+@derive(Copy, Eq, Show)
+pub enum LineOrder {
+    IncreasingY
+    DecreasingY
+    RandomY
+}
+
+@inline(always)
+pub fn LineOrder.from_raw(raw: u8) -> Option<LineOrder> {
+    if raw == 0u8 {
+        .Some(.IncreasingY)
+    } else if raw == 1u8 {
+        .Some(.DecreasingY)
+    } else if raw == 2u8 {
+        .Some(.RandomY)
+    } else {
+        .None
+    }
+}
+
+@inline(always)
+pub fn LineOrder.to_raw(lo: LineOrder) -> u8 {
+    match lo {
+        .IncreasingY => 0u8,
+        .DecreasingY => 1u8,
+        .RandomY => 2u8,
+    }
+}
+
+/// Environment map projection type (`envmap` attribute `u8`).
+@derive(Copy, Eq, Show)
+pub enum EnvMap {
+    LatLong
+    Cube
+}
+
+@inline(always)
+pub fn EnvMap.from_raw(raw: u8) -> Option<EnvMap> {
+    if raw == 0u8 {
+        .Some(.LatLong)
+    } else if raw == 1u8 {
+        .Some(.Cube)
+    } else {
+        .None
+    }
+}
+
+@inline(always)
+pub fn EnvMap.to_raw(e: EnvMap) -> u8 {
+    match e {
+        .LatLong => 0u8,
+        .Cube => 1u8,
+    }
+}
+
+/// Tiled resolution level mode (`tiledesc` low nibble).
+@derive(Copy, Eq, Show)
+pub enum LevelMode {
+    OneLevel
+    MipMap
+    RipMap
+}
+
+/// Tiled resolution level rounding mode (`tiledesc` high nibble).
+@derive(Copy, Eq, Show)
+pub enum RoundingMode {
+    RoundDown
+    RoundUp
+}
+
+/// OpenEXR 2.0 part type (`type` attribute string).
+@derive(Copy, Eq, Show)
+pub enum PartType {
+    ScanlineImage
+    TiledImage
+    DeepScanline
+    DeepTile
+}
+
+/// Inclusive 2D integer rectangle (`box2i`: `x_min..=x_max`, `y_min..=y_max`).
+@derive(Copy, Eq, Show)
+pub struct Box2i {
+    pub x_min: i32
+    pub y_min: i32
+    pub x_max: i32
+    pub y_max: i32
+}
+
+@inline(always)
+pub fn Box2i.from_dimensions(width: u32, height: u32) -> Box2i fails { ExrError } {
+    if width == 0u32 || height == 0u32 {
+        fail .InvalidWindow { x_min: 0i32, y_min: 0i32, x_max: -1i32, y_max: -1i32 }
+    }
+    if width.to_i64() > MAX_WINDOW_COORD || height.to_i64() > MAX_WINDOW_COORD {
+        fail .InvalidWindow { x_min: 0i32, y_min: 0i32, x_max: -1i32, y_max: -1i32 }
+    }
+    Box2i {
+        x_min: 0i32,
+        y_min: 0i32,
+        x_max: (width - 1u32).to_i32(),
+        y_max: (height - 1u32).to_i32(),
+    }
+}
+
+@inline(always)
+pub fn Box2i.validate(b: Box2i) fails { ExrError } {
+    let x0: i64 = b.x_min.to_i64()
+    let y0: i64 = b.y_min.to_i64()
+    let x1: i64 = b.x_max.to_i64()
+    let y1: i64 = b.y_max.to_i64()
+    if x1 < x0 || y1 < y0 {
+        fail .InvalidWindow { x_min: b.x_min, y_min: b.y_min, x_max: b.x_max, y_max: b.y_max }
+    }
+    if x0 <= -MAX_WINDOW_COORD || y0 <= -MAX_WINDOW_COORD || x1 >= MAX_WINDOW_COORD || y1 >= MAX_WINDOW_COORD {
+        fail .InvalidWindow { x_min: b.x_min, y_min: b.y_min, x_max: b.x_max, y_max: b.y_max }
+    }
+}
+
+@inline(always)
+pub fn Box2i.width(b: Box2i) -> u64 {
+    (b.x_max.to_i64() - b.x_min.to_i64() + 1i64).to_u64()
+}
+
+@inline(always)
+pub fn Box2i.height(b: Box2i) -> u64 {
+    (b.y_max.to_i64() - b.y_min.to_i64() + 1i64).to_u64()
+}
+
+/// 2D floating-point rectangle (`box2f`).
+@derive(Copy, Show)
+pub struct Box2f {
+    pub x_min: f32
+    pub y_min: f32
+    pub x_max: f32
+    pub y_max: f32
+}
+
+/// 2D integer vector (`v2i`).
+@derive(Copy, Eq, Show)
+pub struct Vec2i {
+    pub x: i32
+    pub y: i32
+}
+
+/// 2D floating-point vector (`v2f`).
+@derive(Copy, Show)
+pub struct Vec2f {
+    pub x: f32
+    pub y: f32
+}
+
+/// 3D integer vector (`v3i`).
+@derive(Copy, Eq, Show)
+pub struct Vec3i {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+}
+
+/// 3D floating-point vector (`v3f`).
+@derive(Copy, Show)
+pub struct Vec3f {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+/// 3x3 single-precision matrix (`m33f`).
+@derive(Copy, Show)
+pub struct Mat33f {
+    pub m: [f32; 9]
+}
+
+/// 4x4 single-precision matrix (`m44f`).
+@derive(Copy, Show)
+pub struct Mat44f {
+    pub m: [f32; 16]
+}
+
+/// CIE xy primaries and white point (`chromaticities`, 32 bytes).
+@derive(Copy, Show)
+pub struct Chromaticities {
+    pub red_x: f32
+    pub red_y: f32
+    pub green_x: f32
+    pub green_y: f32
+    pub blue_x: f32
+    pub blue_y: f32
+    pub white_x: f32
+    pub white_y: f32
+}
+
+/// Signed numerator over unsigned denominator (`rational`, 8 bytes).
+@derive(Copy, Eq, Show)
+pub struct Rational {
+    pub num: i32
+    pub denom: u32
+}
+
+/// Motion-picture film edge keycode (`keycode`, 28 bytes).
+@derive(Copy, Eq, Show)
+pub struct KeyCode {
+    pub film_mfc_code: i32
+    pub film_type: i32
+    pub prefix: i32
+    pub count: i32
+    pub perf_offset: i32
+    pub perfs_per_frame: i32
+    pub perfs_per_count: i32
+}
+
+/// SMPTE time and control code (`timecode`, 8 bytes: `time_and_flags` + `user_data`).
+@derive(Copy, Eq, Show)
+pub struct TimeCode {
+    pub time_and_flags: u32
+    pub user_data: u32
+}
+
+@inline(always)
+priv fn bcd_to_u8(v: u32) -> u8 {
+    ((v & 0x0Fu32) + 10u32 * ((v >> 4u32) & 0x0Fu32)).to_u8()
+}
+
+@inline(always)
+priv fn u8_to_bcd(v: u8) -> u32 {
+    let u: u32 = v.to_u32() % 10u32
+    let t: u32 = (v.to_u32() / 10u32) % 10u32
+    u | (t << 4u32)
+}
+
+/// Flags controlling SMPTE TV60 timecode packing.
+@derive(Copy, Eq, Show)
+pub struct TimeCodeFlags {
+    pub drop_frame: bool
+    pub color_frame: bool
+}
+
+/// Pack SMPTE TV60 timecode fields into `TimeCode`.
+pub fn TimeCode.pack_tv60(
+    hours: u8,
+    minutes: u8,
+    seconds: u8,
+    frame: u8,
+    flags: TimeCodeFlags,
+    user_data: u32,
+) -> TimeCode {
+    let tf: u32 = (u8_to_bcd(frame) & 0x3Fu32)
+        | (if flags.drop_frame { 1u32 << 6u32 } else { 0u32 })
+        | (if flags.color_frame { 1u32 << 7u32 } else { 0u32 })
+        | ((u8_to_bcd(seconds) & 0x7Fu32) << 8u32)
+        | ((u8_to_bcd(minutes) & 0x7Fu32) << 16u32)
+        | ((u8_to_bcd(hours) & 0x3Fu32) << 24u32)
+    TimeCode { time_and_flags: tf, user_data }
+}
+
+@inline(always)
+pub fn TimeCode.frame(tc: TimeCode) -> u8 {
+    bcd_to_u8(tc.time_and_flags & 0x3Fu32)
+}
+
+@inline(always)
+pub fn TimeCode.seconds(tc: TimeCode) -> u8 {
+    bcd_to_u8((tc.time_and_flags >> 8u32) & 0x7Fu32)
+}
+
+@inline(always)
+pub fn TimeCode.minutes(tc: TimeCode) -> u8 {
+    bcd_to_u8((tc.time_and_flags >> 16u32) & 0x7Fu32)
+}
+
+@inline(always)
+pub fn TimeCode.hours(tc: TimeCode) -> u8 {
+    bcd_to_u8((tc.time_and_flags >> 24u32) & 0x3Fu32)
+}
+
+@inline(always)
+pub fn TimeCode.drop_frame(tc: TimeCode) -> bool {
+    (tc.time_and_flags & (1u32 << 6u32)) != 0u32
+}
+
+@inline(always)
+pub fn TimeCode.color_frame(tc: TimeCode) -> bool {
+    (tc.time_and_flags & (1u32 << 7u32)) != 0u32
+}
+
+/// Extract 4-bit SMPTE binary group `index` (`0..=7`) from `user_data`.
+@inline(always)
+pub fn TimeCode.binary_group(tc: TimeCode, index: u32) -> u8 {
+    if index >= 8u32 {
+        return 0u8
+    }
+    ((tc.user_data >> (index * 4u32)) & 0x0Fu32).to_u8()
+}
+
+/// Tiled image block descriptor (`tiledesc`, 9 bytes).
+@derive(Copy, Eq, Show)
+pub struct TileDesc {
+    pub x_size: u32
+    pub y_size: u32
+    pub level_mode: LevelMode
+    pub rounding_mode: RoundingMode
+}
+
+/// Zero-allocation view of an RGBA8 `preview` thumbnail attribute.
+@derive(Copy)
+pub struct PreviewView {
+    pub width: u32
+    pub height: u32
+    pub pixels: [u8]
+}
+
+/// Zero-allocation view of an OpenEXR `bytes` attribute (`type_hint` + raw payload).
+@derive(Copy)
+pub struct BytesAttrView {
+    pub type_hint: [u8]
+    pub data: [u8]
+}
+
+/// Zero-allocation iterator over a `stringvector` attribute payload (`(i32 len, bytes[len])*`).
+@derive(Copy)
+pub struct StringVecIter {
+    priv data: [u8]
+    priv pos: u64
+}
+
+pub fn StringVecIter.next(mut it: StringVecIter) -> Option<[u8]> fails { ExrError } {
+    if it.pos >= it.data.len() {
+        return .None
+    }
+    if it.data.len() - it.pos < 4u64 {
+        fail .Truncated { offset: it.pos, needed: 4u64, available: it.data.len() - it.pos }
+    }
+    let slen_i: i32 = std.bytes.load_i32_le(it.data, it.pos)
+    if slen_i < 0i32 {
+        fail .InvalidAttributeValue { offset: it.pos }
+    }
+    let slen: u64 = slen_i.to_u64()
+    let start: u64 = it.pos + 4u64
+    if slen > it.data.len() - start {
+        fail .Truncated { offset: start, needed: slen, available: it.data.len() - start }
+    }
+    it.pos = start + slen
+    .Some(it.data[start..it.pos])
+}
+
+// ---------------------------------------------------------------------------
+// Channel List (`chlist`) Zero-Alloc View & Iterator
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation view of a single channel entry in a `chlist` attribute.
+@derive(Copy)
+pub struct ChannelDescView {
+    pub name: [u8]
+    pub sample_type: SampleType
+    pub p_linear: bool
+    pub x_sampling: u32
+    pub y_sampling: u32
+}
+
+/// Zero-allocation iterator over all channels in a validated `chlist` byte slice.
+@derive(Copy)
+pub struct ChannelIter {
+    priv data: [u8]
+    priv pos: u64
+    priv max_name_len: u64
+}
+
+pub fn ChannelIter.next(mut it: ChannelIter) -> Option<ChannelDescView> fails { ExrError } {
+    let n: u64 = it.data.len()
+    if it.pos >= n {
+        fail .MissingNullTerminator { offset: it.pos }
+    }
+    if it.data[it.pos] == 0u8 {
+        it.pos += 1u64
+        return .None
+    }
+    let name_start: u64 = it.pos
+    let p: u64 = name_start
+    while p < n && it.data[p] != 0u8 {
+        p += 1u64
+    }
+    if p >= n {
+        fail .MissingNullTerminator { offset: name_start }
+    }
+    let name_len: u64 = p - name_start
+    if name_len == 0u64 {
+        fail .EmptyName { offset: name_start }
+    }
+    if name_len > it.max_name_len {
+        fail .NameTooLong { offset: name_start, max_len: it.max_name_len }
+    }
+    let meta_pos: u64 = p + 1u64
+    if n - meta_pos < 16u64 {
+        fail .Truncated { offset: meta_pos, needed: 16u64, available: n - meta_pos }
+    }
+    let pt_raw: i32 = std.bytes.load_i32_le(it.data, meta_pos)
+    let .Some(sample_type) = SampleType.from_raw(pt_raw) else {
+        fail .InvalidChannelList { offset: meta_pos }
+    }
+    let pl_raw: u8 = it.data[meta_pos + 4u64]
+    if pl_raw > 1u8 {
+        fail .InvalidChannelList { offset: meta_pos + 4u64 }
+    }
+    let xs_i: i32 = std.bytes.load_i32_le(it.data, meta_pos + 8u64)
+    let ys_i: i32 = std.bytes.load_i32_le(it.data, meta_pos + 12u64)
+    if xs_i <= 0i32 || ys_i <= 0i32 {
+        fail .InvalidChannelList { offset: meta_pos + 8u64 }
+    }
+    it.pos = meta_pos + 16u64
+    .Some(ChannelDescView {
+        name: it.data[name_start..p],
+        sample_type,
+        p_linear: pl_raw == 1u8,
+        x_sampling: xs_i.to_u32(),
+        y_sampling: ys_i.to_u32(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Typed Attribute Table (`AttrType`, `AttrView`, `AttrIter`)
+// ---------------------------------------------------------------------------
+
+/// Recognized OpenEXR attribute type tag (plus `.Custom` for user/extension types).
+@derive(Copy, Eq, Show)
+pub enum AttrType {
+    Chlist
+    Box2i
+    Box2f
+    Compression
+    LineOrder
+    V2f
+    V2i
+    V3f
+    V3i
+    M33f
+    M44f
+    Float
+    Double
+    Int
+    String
+    StringVector
+    Chromaticities
+    Rational
+    KeyCode
+    TimeCode
+    EnvMap
+    TileDesc
+    Preview
+    Bytes
+    Custom
+}
+
+/// Classify an OpenEXR attribute type name byte slice into `AttrType`.
+pub fn classify_attr_type(t: [u8]) -> AttrType {
+    let n: u64 = t.len()
+    if n == 3u64 {
+        if slice_eq(t, "v2f") { return .V2f }
+        if slice_eq(t, "v2i") { return .V2i }
+        if slice_eq(t, "v3f") { return .V3f }
+        if slice_eq(t, "v3i") { return .V3i }
+        if slice_eq(t, "int") { return .Int }
+        return .Custom
+    }
+    if n == 4u64 {
+        if slice_eq(t, "m33f") { return .M33f }
+        if slice_eq(t, "m44f") { return .M44f }
+        return .Custom
+    }
+    if n == 5u64 {
+        if slice_eq(t, "box2i") { return .Box2i }
+        if slice_eq(t, "box2f") { return .Box2f }
+        if slice_eq(t, "float") { return .Float }
+        if slice_eq(t, "bytes") { return .Bytes }
+        return .Custom
+    }
+    if n == 6u64 {
+        if slice_eq(t, "chlist") { return .Chlist }
+        if slice_eq(t, "double") { return .Double }
+        if slice_eq(t, "string") { return .String }
+        if slice_eq(t, "envmap") { return .EnvMap }
+        return .Custom
+    }
+    if n == 7u64 {
+        if slice_eq(t, "keycode") { return .KeyCode }
+        if slice_eq(t, "preview") { return .Preview }
+        return .Custom
+    }
+    if n == 8u64 {
+        if slice_eq(t, "rational") { return .Rational }
+        if slice_eq(t, "timecode") { return .TimeCode }
+        if slice_eq(t, "tiledesc") { return .TileDesc }
+        return .Custom
+    }
+    if n == 9u64 {
+        if slice_eq(t, "lineOrder") { return .LineOrder }
+        return .Custom
+    }
+    if n == 11u64 {
+        if slice_eq(t, "compression") { return .Compression }
+        return .Custom
+    }
+    if n == 12u64 {
+        if slice_eq(t, "stringvector") { return .StringVector }
+        return .Custom
+    }
+    if n == 14u64 {
+        if slice_eq(t, "chromaticities") { return .Chromaticities }
+        return .Custom
+    }
+    .Custom
+}
+
+/// Zero-allocation view of a single header attribute `(name, type_name, value)`.
+@derive(Copy)
+pub struct AttrView {
+    pub name: [u8]
+    pub type_name: [u8]
+    pub attr_type: AttrType
+    pub value: [u8]
+    pub offset: u64
+    priv max_name_len: u64
+}
+
+pub fn AttrView.as_box2i(a: AttrView) -> Box2i fails { ExrError } {
+    if a.attr_type != .Box2i || a.value.len() != 16u64 {
+        fail .InvalidAttributeValue { offset: a.offset }
+    }
+    Box2i {
+        x_min: std.bytes.load_i32_le(a.value, 0u64),
+        y_min: std.bytes.load_i32_le(a.value, 4u64),
+        x_max: std.bytes.load_i32_le(a.value, 8u64),
+        y_max: std.bytes.load_i32_le(a.value, 12u64),
+    }
+}
+
+pub fn AttrView.as_box2f(a: AttrView) -> Box2f fails { ExrError } {
+    if a.attr_type != .Box2f || a.value.len() != 16u64 {
+        fail .InvalidAttributeValue { offset: a.offset }
+    }
+    Box2f {
+        x_min: load_f32_le(a.value, 0u64),
+        y_min: load_f32_le(a.value, 4u64),
+        x_max: load_f32_le(a.value, 8u64),
+        y_max: load_f32_le(a.value, 12u64),
+    }
+}
+
+pub fn AttrView.as_compression(a: AttrView) -> Compression fails { ExrError } {
+    if a.attr_type != .Compression || a.value.len() != 1u64 {
+        fail .InvalidAttributeValue { offset: a.offset }
+    }
+    let raw: u8 = a.value[0u64]
+    let .Some(c) = Compression.from_raw(raw) else {
+        fail .InvalidCompression { raw }
+    }
+    c
+}
+
+pub fn AttrView.as_line_order(a: AttrView) -> LineOrder fails { ExrError } {
+    if a.attr_type != .LineOrder || a.value.len() != 1u64 {
+        fail .InvalidAttributeValue { offset: a.offset }
+    }
+    let raw: u8 = a.value[0u64]
+    let .Some(lo) = LineOrder.from_raw(raw) else {
+        fail .InvalidLineOrder { raw }
+    }
+    lo
+}
+
+pub fn AttrView.as_v2i(a: AttrView) -> Vec2i fails { ExrError } {
+    if a.attr_type != .V2i || a.value.len() != 8u64 {
+        fail .InvalidAttributeValue { offset: a.offset }
+    }
+    Vec2i {
+        x: std.bytes.load_i32_le(a.value, 0u64),
+        y: std.bytes.load_i32_le(a.value, 4u64),
+    }
+}
+
+pub fn AttrView.as_v2f(a: AttrView) -> Vec2f fails { ExrError } {
+    if a.attr_type != .V2f || a.value.len() != 8u64 {
+        fail .InvalidAttributeValue { offset: a.offset }
+    }
+    Vec2f {
+        x: load_f32_le(a.value, 0u64),
+        y: load_f32_le(a.value, 4u64),
+    }
+}
+
+pub fn AttrView.as_v3i(a: AttrView) -> Vec3i fails { ExrError } {
+    if a.attr_type != .V3i || a.value.len() != 12u64 {
+        fail .InvalidAttributeValue { offset: a.offset }
+    }
+    Vec3i {
+        x: std.bytes.load_i32_le(a.value, 0u64),
+        y: std.bytes.load_i32_le(a.value, 4u64),
+        z: std.bytes.load_i32_le(a.value, 8u64),
+    }
+}
+
+pub fn AttrView.as_v3f(a: AttrView) -> Vec3f fails { ExrError } {
+    if a.attr_type != .V3f || a.value.len() != 12u64 {
+        fail .InvalidAttributeValue { offset: a.offset }
+    }
+    Vec3f {
+        x: load_f32_le(a.value, 0u64),
+        y: load_f32_le(a.value, 4u64),
+        z: load_f32_le(a.value, 8u64),
+    }
+}
+
+pub fn AttrView.as_m33f(a: AttrView) -> Mat33f fails { ExrError } {
+    if a.attr_type != .M33f || a.value.len() != 36u64 {
+        fail .InvalidAttributeValue { offset: a.offset }
+    }
+    let m: [f32; 9] = [0.0f32; 9]
+    let i: u64 = 0u64
+    while i < 9u64 {
+        m[i] = load_f32_le(a.value, i * 4u64)
+        i += 1u64
+    }
+    Mat33f { m }
+}
+
+pub fn AttrView.as_m44f(a: AttrView) -> Mat44f fails { ExrError } {
+    if a.attr_type != .M44f || a.value.len() != 64u64 {
+        fail .InvalidAttributeValue { offset: a.offset }
+    }
+    let m: [f32; 16] = [0.0f32; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        m[i] = load_f32_le(a.value, i * 4u64)
+        i += 1u64
+    }
+    Mat44f { m }
+}
+
+pub fn AttrView.as_f32(a: AttrView) -> f32 fails { ExrError } {
+    if a.attr_type != .Float || a.value.len() != 4u64 {
+        fail .InvalidAttributeValue { offset: a.offset }
+    }
+    load_f32_le(a.value, 0u64)
+}
+
+pub fn AttrView.as_f64(a: AttrView) -> f64 fails { ExrError } {
+    if a.attr_type != .Double || a.value.len() != 8u64 {
+        fail .InvalidAttributeValue { offset: a.offset }
+    }
+    load_f64_le(a.value, 0u64)
+}
+
+pub fn AttrView.as_i32(a: AttrView) -> i32 fails { ExrError } {
+    if a.attr_type != .Int || a.value.len() != 4u64 {
+        fail .InvalidAttributeValue { offset: a.offset }
+    }
+    std.bytes.load_i32_le(a.value, 0u64)
+}
+
+pub fn AttrView.as_string(a: AttrView) -> [u8] fails { ExrError } {
+    if a.attr_type != .String {
+        fail .InvalidAttributeValue { offset: a.offset }
+    }
+    a.value
+}
+
+pub fn AttrView.as_string_vector(a: AttrView) -> StringVecIter fails { ExrError } {
+    if a.attr_type != .StringVector {
+        fail .InvalidAttributeValue { offset: a.offset }
+    }
+    StringVecIter { data: a.value, pos: 0u64 }
+}
+
+pub fn AttrView.as_chromaticities(a: AttrView) -> Chromaticities fails { ExrError } {
+    if a.attr_type != .Chromaticities || a.value.len() != 32u64 {
+        fail .InvalidAttributeValue { offset: a.offset }
+    }
+    Chromaticities {
+        red_x: load_f32_le(a.value, 0u64),
+        red_y: load_f32_le(a.value, 4u64),
+        green_x: load_f32_le(a.value, 8u64),
+        green_y: load_f32_le(a.value, 12u64),
+        blue_x: load_f32_le(a.value, 16u64),
+        blue_y: load_f32_le(a.value, 20u64),
+        white_x: load_f32_le(a.value, 24u64),
+        white_y: load_f32_le(a.value, 28u64),
+    }
+}
+
+pub fn AttrView.as_rational(a: AttrView) -> Rational fails { ExrError } {
+    if a.attr_type != .Rational || a.value.len() != 8u64 {
+        fail .InvalidAttributeValue { offset: a.offset }
+    }
+    Rational {
+        num: std.bytes.load_i32_le(a.value, 0u64),
+        denom: std.bytes.load_u32_le(a.value, 4u64),
+    }
+}
+
+pub fn AttrView.as_keycode(a: AttrView) -> KeyCode fails { ExrError } {
+    if a.attr_type != .KeyCode || a.value.len() != 28u64 {
+        fail .InvalidAttributeValue { offset: a.offset }
+    }
+    KeyCode {
+        film_mfc_code: std.bytes.load_i32_le(a.value, 0u64),
+        film_type: std.bytes.load_i32_le(a.value, 4u64),
+        prefix: std.bytes.load_i32_le(a.value, 8u64),
+        count: std.bytes.load_i32_le(a.value, 12u64),
+        perf_offset: std.bytes.load_i32_le(a.value, 16u64),
+        perfs_per_frame: std.bytes.load_i32_le(a.value, 20u64),
+        perfs_per_count: std.bytes.load_i32_le(a.value, 24u64),
+    }
+}
+
+pub fn AttrView.as_timecode(a: AttrView) -> TimeCode fails { ExrError } {
+    if a.attr_type != .TimeCode || a.value.len() != 8u64 {
+        fail .InvalidAttributeValue { offset: a.offset }
+    }
+    TimeCode {
+        time_and_flags: std.bytes.load_u32_le(a.value, 0u64),
+        user_data: std.bytes.load_u32_le(a.value, 4u64),
+    }
+}
+
+pub fn AttrView.as_envmap(a: AttrView) -> EnvMap fails { ExrError } {
+    if a.attr_type != .EnvMap || a.value.len() != 1u64 {
+        fail .InvalidAttributeValue { offset: a.offset }
+    }
+    let .Some(em) = EnvMap.from_raw(a.value[0u64]) else {
+        fail .InvalidAttributeValue { offset: a.offset }
+    }
+    em
+}
+
+pub fn AttrView.as_tiledesc(a: AttrView) -> TileDesc fails { ExrError } {
+    if a.attr_type != .TileDesc || a.value.len() != 9u64 {
+        fail .InvalidTileDescription { offset: a.offset }
+    }
+    let x_size: u32 = std.bytes.load_u32_le(a.value, 0u64)
+    let y_size: u32 = std.bytes.load_u32_le(a.value, 4u64)
+    let mode: u8 = a.value[8u64]
+    let lm_raw: u8 = mode & 0x0Fu8
+    let rm_raw: u8 = (mode >> 4u8) & 0x0Fu8
+    let level_mode: LevelMode = if lm_raw == 0u8 {
+        .OneLevel
+    } else if lm_raw == 1u8 {
+        .MipMap
+    } else if lm_raw == 2u8 {
+        .RipMap
+    } else {
+        fail .InvalidTileDescription { offset: a.offset }
+    }
+    let rounding_mode: RoundingMode = if rm_raw == 0u8 {
+        .RoundDown
+    } else if rm_raw == 1u8 {
+        .RoundUp
+    } else {
+        fail .InvalidTileDescription { offset: a.offset }
+    }
+    TileDesc { x_size, y_size, level_mode, rounding_mode }
+}
+
+pub fn AttrView.as_preview(a: AttrView) -> PreviewView fails { ExrError } {
+    if a.attr_type != .Preview || a.value.len() < 8u64 {
+        fail .InvalidAttributeValue { offset: a.offset }
+    }
+    let w: u32 = std.bytes.load_u32_le(a.value, 0u64)
+    let h: u32 = std.bytes.load_u32_le(a.value, 4u64)
+    let px: u64 = checked_mul_u64(w.to_u64(), h.to_u64())?
+    let need: u64 = checked_mul_u64(px, 4u64)?
+    if a.value.len() - 8u64 != need {
+        fail .InvalidAttributeValue { offset: a.offset }
+    }
+    PreviewView { width: w, height: h, pixels: a.value[8u64..a.value.len()] }
+}
+
+pub fn AttrView.as_bytes_attr(a: AttrView) -> BytesAttrView fails { ExrError } {
+    if a.attr_type != .Bytes || a.value.len() < 4u64 {
+        fail .InvalidAttributeValue { offset: a.offset }
+    }
+    let hlen: u64 = std.bytes.load_u32_le(a.value, 0u64).to_u64()
+    if hlen > a.value.len() - 4u64 {
+        fail .InvalidAttributeValue { offset: a.offset }
+    }
+    BytesAttrView {
+        type_hint: a.value[4u64..4u64 + hlen],
+        data: a.value[4u64 + hlen..a.value.len()],
+    }
+}
+
+pub fn AttrView.as_channels(a: AttrView) -> ChannelIter fails { ExrError } {
+    if a.attr_type != .Chlist {
+        fail .InvalidAttributeValue { offset: a.offset }
+    }
+    ChannelIter { data: a.value, pos: 0u64, max_name_len: a.max_name_len }
+}
+
+/// Zero-allocation iterator over all attributes within a single part header.
+@derive(Copy)
+pub struct AttrIter {
+    priv data: [u8]
+    priv pos: u64
+    priv end: u64
+    priv max_name_len: u64
+}
+
+pub fn AttrIter.next(mut it: AttrIter) -> Option<AttrView> fails { ExrError } {
+    if it.pos >= it.end {
+        return .None
+    }
+    if it.data[it.pos] == 0u8 {
+        it.pos = it.end
+        return .None
+    }
+    let entry_off: u64 = it.pos
+
+    // 1. Attribute name (NUL-terminated)
+    let p: u64 = entry_off
+    while p < it.end && it.data[p] != 0u8 {
+        p += 1u64
+    }
+    if p >= it.end {
+        fail .MissingNullTerminator { offset: entry_off }
+    }
+    let name_len: u64 = p - entry_off
+    if name_len == 0u64 {
+        fail .EmptyName { offset: entry_off }
+    }
+    if name_len > it.max_name_len {
+        fail .NameTooLong { offset: entry_off, max_len: it.max_name_len }
+    }
+    let name_slice: [u8] = it.data[entry_off..p]
+
+    // 2. Attribute type name (NUL-terminated)
+    let type_start: u64 = p + 1u64
+    let tp: u64 = type_start
+    while tp < it.end && it.data[tp] != 0u8 {
+        tp += 1u64
+    }
+    if tp >= it.end {
+        fail .MissingNullTerminator { offset: type_start }
+    }
+    let type_len: u64 = tp - type_start
+    if type_len == 0u64 {
+        fail .EmptyName { offset: type_start }
+    }
+    if type_len > it.max_name_len {
+        fail .NameTooLong { offset: type_start, max_len: it.max_name_len }
+    }
+    let type_slice: [u8] = it.data[type_start..tp]
+
+    // 3. Attribute byte size (`i32` LE >= 0) and raw value slice
+    let sz_pos: u64 = tp + 1u64
+    if it.end - sz_pos < 4u64 {
+        fail .Truncated { offset: sz_pos, needed: 4u64, available: it.end - sz_pos }
+    }
+    let sz_i: i32 = std.bytes.load_i32_le(it.data, sz_pos)
+    if sz_i < 0i32 {
+        fail .InvalidAttributeSize { offset: sz_pos, size: sz_i }
+    }
+    let sz: u64 = sz_i.to_u64()
+    let val_start: u64 = sz_pos + 4u64
+    if sz > it.end - val_start {
+        fail .Truncated { offset: val_start, needed: sz, available: it.end - val_start }
+    }
+    it.pos = val_start + sz
+    .Some(AttrView {
+        name: name_slice,
+        type_name: type_slice,
+        attr_type: classify_attr_type(type_slice),
+        value: it.data[val_start..it.pos],
+        offset: entry_off,
+        max_name_len: it.max_name_len,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Chunk Count & Tile Math (Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+priv fn floor_log2_u64(v0: u64) -> u64 {
+    let v: u64 = v0
+    let r: u64 = 0u64
+    while v > 1u64 {
+        v = v >> 1u64
+        r += 1u64
+    }
+    r
+}
+
+priv fn ceil_log2_u64(v: u64) -> u64 {
+    if v <= 1u64 {
+        return 0u64
+    }
+    floor_log2_u64(v - 1u64) + 1u64
+}
+
+priv fn tile_level_count(mode: RoundingMode, full_res: u64) -> u64 {
+    match mode {
+        .RoundDown => floor_log2_u64(full_res) + 1u64,
+        .RoundUp => ceil_log2_u64(full_res) + 1u64,
+    }
+}
+
+priv fn tile_level_size(mode: RoundingMode, full_res: u64, level: u64) -> u64 {
+    if level >= 63u64 {
+        return 1u64
+    }
+    let denom: u64 = 1u64 << level
+    let s: u64 = match mode {
+        .RoundDown => full_res >> level,
+        .RoundUp => div_ceil_u64(full_res, denom),
+    }
+    if s == 0u64 { 1u64 } else { s }
+}
+
+/// Compute total chunk count for a tiled part (`OneLevel`, `MipMap`, or `RipMap`).
+pub fn compute_tiled_chunk_count(
+    width: u64,
+    height: u64,
+    td: TileDesc,
+) -> u64 fails { ExrError } {
+    if td.x_size == 0u32 || td.y_size == 0u32 {
+        fail .InvalidTileDescription { offset: 0u64 }
+    }
+    let tx: u64 = td.x_size.to_u64()
+    let ty: u64 = td.y_size.to_u64()
+    match td.level_mode {
+        .OneLevel => {
+            let nx: u64 = div_ceil_u64(width, tx)
+            let ny: u64 = div_ceil_u64(height, ty)
+            checked_mul_u64(nx, ny)?
+        },
+        .MipMap => {
+            let max_dim: u64 = if width > height { width } else { height }
+            let n_lvls: u64 = tile_level_count(td.rounding_mode, max_dim)
+            let total: u64 = 0u64
+            let l: u64 = 0u64
+            while l < n_lvls {
+                let lw: u64 = tile_level_size(td.rounding_mode, width, l)
+                let lh: u64 = tile_level_size(td.rounding_mode, height, l)
+                let blocks: u64 = checked_mul_u64(div_ceil_u64(lw, tx), div_ceil_u64(lh, ty))?
+                total = checked_add_u64(total, blocks)?
+                l += 1u64
+            }
+            total
+        },
+        .RipMap => {
+            let nx_lvls: u64 = tile_level_count(td.rounding_mode, width)
+            let ny_lvls: u64 = tile_level_count(td.rounding_mode, height)
+            let total: u64 = 0u64
+            let ly: u64 = 0u64
+            while ly < ny_lvls {
+                let lh: u64 = tile_level_size(td.rounding_mode, height, ly)
+                let by: u64 = div_ceil_u64(lh, ty)
+                let lx: u64 = 0u64
+                while lx < nx_lvls {
+                    let lw: u64 = tile_level_size(td.rounding_mode, width, lx)
+                    let blocks: u64 = checked_mul_u64(div_ceil_u64(lw, tx), by)?
+                    total = checked_add_u64(total, blocks)?
+                    lx += 1u64
+                }
+                ly += 1u64
+            }
+            total
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Part Header View & Scanline Chunk View
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation view of a single scanline chunk located via the offset table.
+@derive(Copy)
+pub struct ScanlineChunkView {
+    pub part_index: u64
+    pub chunk_index: u64
+    pub y_coordinate: i32
+    pub lines_in_block: u64
+    pub expected_uncompressed_bytes: u64
+    pub packed_data: [u8]
+    pub file_offset: u64
+}
+
+/// Zero-allocation validated view of one OpenEXR part header and its chunk offset table.
+@derive(Copy)
+pub struct PartHeaderView {
+    pub part_index: u64
+    pub data: [u8]
+    pub attr_start: u64
+    pub attr_end: u64
+    pub chlist_start: u64
+    pub chlist_end: u64
+    pub offset_table_start: u64
+    pub min_chunk_offset: u64
+    pub chunk_count: u64
+    pub data_window: Box2i
+    pub display_window: Box2i
+    pub compression: Compression
+    pub line_order: LineOrder
+    pub pixel_aspect_ratio: f32
+    pub screen_window_center: Vec2f
+    pub screen_window_width: f32
+    pub part_type: PartType
+    pub has_tiles: bool
+    pub tile_desc: TileDesc
+    pub channel_count: u64
+    pub bytes_per_pixel: u64
+    pub has_subsampling: bool
+    pub has_name: bool
+    pub name_start: u64
+    pub name_end: u64
+    pub is_multi_part: bool
+    pub is_long_names: bool
+    pub is_deep: bool
+}
+
+@inline(always)
+pub fn PartHeaderView.width(p: PartHeaderView) -> u64 {
+    p.data_window.width()
+}
+
+@inline(always)
+pub fn PartHeaderView.height(p: PartHeaderView) -> u64 {
+    p.data_window.height()
+}
+
+@inline(always)
+pub fn PartHeaderView.lines_per_block(p: PartHeaderView) -> u64 {
+    p.compression.scan_lines_per_block()
+}
+
+@inline(always)
+pub fn PartHeaderView.name(p: PartHeaderView) -> Option<[u8]> {
+    if p.has_name {
+        .Some(p.data[p.name_start..p.name_end])
+    } else {
+        .None
+    }
+}
+
+/// Zero-allocation iterator over every attribute in this part's header.
+@inline(always)
+pub fn PartHeaderView.attrs(p: PartHeaderView) -> AttrIter {
+    AttrIter {
+        data: p.data,
+        pos: p.attr_start,
+        end: p.attr_end,
+        max_name_len: if p.is_long_names { LONG_NAME_MAX } else { SHORT_NAME_MAX },
+    }
+}
+
+/// Find the first attribute matching `name` with zero heap allocations.
+pub fn PartHeaderView.find_attr(p: PartHeaderView, name: [u8]) -> Option<AttrView> fails { ExrError } {
+    let max_name_len: u64 = if p.is_long_names { LONG_NAME_MAX } else { SHORT_NAME_MAX }
+    let pos: u64 = p.attr_start
+    let end: u64 = p.attr_end
+    while pos < end {
+        if p.data[pos] == 0u8 {
+            return .None
+        }
+        let entry_off: u64 = pos
+        let q: u64 = entry_off
+        while q < end && p.data[q] != 0u8 {
+            q += 1u64
+        }
+        if q >= end {
+            fail .MissingNullTerminator { offset: entry_off }
+        }
+        let name_len: u64 = q - entry_off
+        if name_len == 0u64 {
+            fail .EmptyName { offset: entry_off }
+        }
+        if name_len > max_name_len {
+            fail .NameTooLong { offset: entry_off, max_len: max_name_len }
+        }
+        let attr_name: [u8] = p.data[entry_off..q]
+
+        let t_start: u64 = q + 1u64
+        let tp: u64 = t_start
+        while tp < end && p.data[tp] != 0u8 {
+            tp += 1u64
+        }
+        if tp >= end {
+            fail .MissingNullTerminator { offset: t_start }
+        }
+        let type_len: u64 = tp - t_start
+        if type_len == 0u64 {
+            fail .EmptyName { offset: t_start }
+        }
+        if type_len > max_name_len {
+            fail .NameTooLong { offset: t_start, max_len: max_name_len }
+        }
+        let type_name: [u8] = p.data[t_start..tp]
+
+        let sz_pos: u64 = tp + 1u64
+        if end - sz_pos < 4u64 {
+            fail .Truncated { offset: sz_pos, needed: 4u64, available: end - sz_pos }
+        }
+        let sz_i: i32 = std.bytes.load_i32_le(p.data, sz_pos)
+        if sz_i < 0i32 {
+            fail .InvalidAttributeSize { offset: sz_pos, size: sz_i }
+        }
+        let sz: u64 = sz_i.to_u64()
+        let val_start: u64 = sz_pos + 4u64
+        if sz > end - val_start {
+            fail .Truncated { offset: val_start, needed: sz, available: end - val_start }
+        }
+        pos = val_start + sz
+        if slice_eq(attr_name, name) {
+            return .Some(AttrView {
+                name: attr_name,
+                type_name,
+                attr_type: classify_attr_type(type_name),
+                value: p.data[val_start..pos],
+                offset: entry_off,
+                max_name_len,
+            })
+        }
+    }
+    .None
+}
+
+/// Zero-allocation iterator over this part's channels (guaranteed sorted lexicographically).
+@inline(always)
+pub fn PartHeaderView.channels(p: PartHeaderView) -> ChannelIter {
+    ChannelIter {
+        data: p.data[p.chlist_start..p.chlist_end],
+        pos: 0u64,
+        max_name_len: if p.is_long_names { LONG_NAME_MAX } else { SHORT_NAME_MAX },
+    }
+}
+
+/// Read the `u64` LE byte offset of chunk `chunk_idx` from this part's offset table.
+@inline(always)
+pub fn PartHeaderView.chunk_offset(p: PartHeaderView, chunk_idx: u64) -> u64 fails { ExrError } {
+    if chunk_idx >= p.chunk_count {
+        fail .ChunkOutOfBounds { chunk: chunk_idx, total: p.chunk_count }
+    }
+    let off_pos: u64 = p.offset_table_start + chunk_idx * 8u64
+    let off: u64 = std.bytes.load_u64_le(p.data, off_pos)
+    if off < p.min_chunk_offset || off >= p.data.len() {
+        fail .InvalidChunkOffset { offset: off, file_len: p.data.len() }
+    }
+    off
+}
+
+/// Compute exact uncompressed byte count for a scanline block covering `lines_in_block`
+/// starting at absolute coordinate `y_start`.
+pub fn PartHeaderView.scanline_block_uncompressed_bytes(
+    p: PartHeaderView,
+    y_start: i32,
+    lines_in_block: u64,
+) -> u64 fails { ExrError } {
+    let w: u64 = p.width()
+    if !p.has_subsampling {
+        let row_bytes: u64 = checked_mul_u64(w, p.bytes_per_pixel)?
+        return checked_mul_u64(row_bytes, lines_in_block)?
+    }
+    let total: u64 = 0u64
+    let cit: ChannelIter = p.channels()
+    loop {
+        let .Some(ch) = cit.next()? else { break }
+        let bps: u64 = ch.sample_type.bytes_per_sample()
+        let x_samp: u64 = ch.x_sampling.to_u64()
+        let y_samp: i32 = ch.y_sampling.to_i32()
+        let samples_per_line: u64 = w / x_samp
+        let line_bytes: u64 = checked_mul_u64(samples_per_line, bps)?
+        let ly: u64 = 0u64
+        while ly < lines_in_block {
+            let abs_y: i32 = y_start + ly.to_i32()
+            if mod_p_i32(abs_y, y_samp) == 0i32 {
+                total = checked_add_u64(total, line_bytes)?
+            }
+            ly += 1u64
+        }
+    }
+    total
+}
+
+/// Parse and validate the raw framing of scanline chunk `chunk_idx` with 0 heap allocations.
+pub fn PartHeaderView.scanline_chunk(
+    p: PartHeaderView,
+    chunk_idx: u64,
+) -> ScanlineChunkView fails { ExrError } {
+    if p.part_type != .ScanlineImage || p.is_deep || p.has_tiles {
+        fail .UnsupportedFeature
+    }
+    let off: u64 = p.chunk_offset(chunk_idx)?
+    let n: u64 = p.data.len()
+    let pos: u64 = off
+
+    // Multi-part chunks begin with `part_number: i32` LE.
+    let part_num: u64 = 0u64
+    if p.is_multi_part {
+        if n - pos < 4u64 {
+            fail .Truncated { offset: pos, needed: 4u64, available: n - pos }
+        }
+        let pn_i: i32 = std.bytes.load_i32_le(p.data, pos)
+        if pn_i < 0i32 || pn_i.to_u64() != p.part_index {
+            fail .InvalidChunkHeader { offset: pos }
+        }
+        part_num = pn_i.to_u64()
+        pos += 4u64
+    }
+
+    if n - pos < 8u64 {
+        fail .Truncated { offset: pos, needed: 8u64, available: n - pos }
+    }
+    let y_coord: i32 = std.bytes.load_i32_le(p.data, pos)
+    let packed_i: i32 = std.bytes.load_i32_le(p.data, pos + 4u64)
+    pos += 8u64
+
+    if packed_i < 0i32 {
+        fail .InvalidChunkHeader { offset: off }
+    }
+    let packed_len: u64 = packed_i.to_u64()
+    if packed_len > n - pos {
+        fail .Truncated { offset: pos, needed: packed_len, available: n - pos }
+    }
+
+    // Validate Y coordinate inside dataWindow and compute lines in this block.
+    if y_coord < p.data_window.y_min || y_coord > p.data_window.y_max {
+        fail .InvalidChunkHeader { offset: off }
+    }
+    let lpb: u64 = p.lines_per_block()
+    let rel_y: u64 = (y_coord.to_i64() - p.data_window.y_min.to_i64()).to_u64()
+    if (rel_y % lpb) != 0u64 {
+        fail .InvalidChunkHeader { offset: off }
+    }
+    let rem_lines: u64 = p.height() - rel_y
+    let lines_in_block: u64 = if rem_lines < lpb { rem_lines } else { lpb }
+
+    let expected_uncomp: u64 = p.scanline_block_uncompressed_bytes(y_coord, lines_in_block)?
+    if packed_len > expected_uncomp {
+        fail .InvalidChunkHeader { offset: off }
+    }
+    if p.compression == .None && packed_len != expected_uncomp {
+        fail .InvalidChunkHeader { offset: off }
+    }
+
+    ScanlineChunkView {
+        part_index: part_num,
+        chunk_index: chunk_idx,
+        y_coordinate: y_coord,
+        lines_in_block,
+        expected_uncompressed_bytes: expected_uncomp,
+        packed_data: p.data[pos..pos + packed_len],
+        file_offset: off,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal Single-Header Scanner & Validator (Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+priv struct ParsedHeaderRaw {
+    priv part: PartHeaderView
+    priv next_pos: u64
+}
+
+/// Parse and validate one OpenEXR part header starting at `start_pos` in `data`.
+priv fn parse_one_part_header(
+    data: [u8],
+    start_pos: u64,
+    part_index: u64,
+    flags: ExrHeaderFlags,
+) -> ParsedHeaderRaw fails { ExrError } {
+    let n: u64 = data.len()
+    if start_pos >= n {
+        fail .Truncated { offset: start_pos, needed: 1u64, available: 0u64 }
+    }
+    let max_name_len: u64 = if flags.is_long_names { LONG_NAME_MAX } else { SHORT_NAME_MAX }
+
+    let has_channels: bool = false
+    let chlist_start: u64 = 0u64
+    let chlist_end: u64 = 0u64
+
+    let has_compression: bool = false
+    let compression: Compression = .None
+
+    let has_data_window: bool = false
+    let data_window: Box2i = Box2i { x_min: 0i32, y_min: 0i32, x_max: 0i32, y_max: 0i32 }
+
+    let has_display_window: bool = false
+    let display_window: Box2i = Box2i { x_min: 0i32, y_min: 0i32, x_max: 0i32, y_max: 0i32 }
+
+    let has_line_order: bool = false
+    let line_order: LineOrder = .IncreasingY
+
+    let has_pixel_aspect: bool = false
+    let pixel_aspect_ratio: f32 = 1.0f32
+
+    let has_screen_center: bool = false
+    let screen_window_center: Vec2f = Vec2f { x: 0.0f32, y: 0.0f32 }
+
+    let has_screen_width: bool = false
+    let screen_window_width: f32 = 1.0f32
+
+    let has_tiles: bool = false
+    let tile_desc: TileDesc = TileDesc {
+        x_size: 0u32,
+        y_size: 0u32,
+        level_mode: .OneLevel,
+        rounding_mode: .RoundDown,
+    }
+
+    let has_type: bool = false
+    let part_type: PartType = if flags.is_tiled {
+        .TiledImage
+    } else if flags.is_non_image {
+        .DeepScanline
+    } else {
+        .ScanlineImage
+    }
+
+    let has_chunk_count: bool = false
+    let declared_chunk_count: u64 = 0u64
+
+    let has_name: bool = false
+    let name_start: u64 = 0u64
+    let name_end: u64 = 0u64
+
+    let pos: u64 = start_pos
+    let found_end: bool = false
+
+    while pos < n {
+        if data[pos] == 0u8 {
+            found_end = true
+            break
+        }
+        let entry_off: u64 = pos
+
+        // Name
+        let p: u64 = pos
+        while p < n && data[p] != 0u8 {
+            p += 1u64
+        }
+        if p >= n {
+            fail .MissingNullTerminator { offset: pos }
+        }
+        let name_len: u64 = p - pos
+        if name_len == 0u64 {
+            fail .EmptyName { offset: pos }
+        }
+        if name_len > max_name_len {
+            fail .NameTooLong { offset: pos, max_len: max_name_len }
+        }
+        let attr_name: [u8] = data[pos..p]
+
+        // Type name
+        let t_start: u64 = p + 1u64
+        let tp: u64 = t_start
+        while tp < n && data[tp] != 0u8 {
+            tp += 1u64
+        }
+        if tp >= n {
+            fail .MissingNullTerminator { offset: t_start }
+        }
+        let type_len: u64 = tp - t_start
+        if type_len == 0u64 {
+            fail .EmptyName { offset: t_start }
+        }
+        if type_len > max_name_len {
+            fail .NameTooLong { offset: t_start, max_len: max_name_len }
+        }
+        let type_name: [u8] = data[t_start..tp]
+
+        // Value length + slice
+        let sz_pos: u64 = tp + 1u64
+        if n - sz_pos < 4u64 {
+            fail .Truncated { offset: sz_pos, needed: 4u64, available: n - sz_pos }
+        }
+        let sz_i: i32 = std.bytes.load_i32_le(data, sz_pos)
+        if sz_i < 0i32 {
+            fail .InvalidAttributeSize { offset: sz_pos, size: sz_i }
+        }
+        let sz: u64 = sz_i.to_u64()
+        let val_start: u64 = sz_pos + 4u64
+        if sz > n - val_start {
+            fail .Truncated { offset: val_start, needed: sz, available: n - val_start }
+        }
+        let val_end: u64 = val_start + sz
+        let av: AttrView = AttrView {
+            name: attr_name,
+            type_name,
+            attr_type: classify_attr_type(type_name),
+            value: data[val_start..val_end],
+            offset: entry_off,
+            max_name_len,
+        }
+
+        // Dispatch standard required/structural attributes
+        if slice_eq(attr_name, "channels") {
+            if av.attr_type != .Chlist {
+                fail .InvalidAttributeValue { offset: entry_off }
+            }
+            has_channels = true
+            chlist_start = val_start
+            chlist_end = val_end
+        } else if slice_eq(attr_name, "compression") {
+            compression = av.as_compression()?
+            has_compression = true
+        } else if slice_eq(attr_name, "dataWindow") {
+            data_window = av.as_box2i()?
+            has_data_window = true
+        } else if slice_eq(attr_name, "displayWindow") {
+            display_window = av.as_box2i()?
+            has_display_window = true
+        } else if slice_eq(attr_name, "lineOrder") {
+            line_order = av.as_line_order()?
+            has_line_order = true
+        } else if slice_eq(attr_name, "pixelAspectRatio") {
+            pixel_aspect_ratio = av.as_f32()?
+            has_pixel_aspect = true
+        } else if slice_eq(attr_name, "screenWindowCenter") {
+            screen_window_center = av.as_v2f()?
+            has_screen_center = true
+        } else if slice_eq(attr_name, "screenWindowWidth") {
+            screen_window_width = av.as_f32()?
+            has_screen_width = true
+        } else if slice_eq(attr_name, "tiles") {
+            tile_desc = av.as_tiledesc()?
+            has_tiles = true
+        } else if slice_eq(attr_name, "type") {
+            let ts: [u8] = av.as_string()?
+            if slice_eq(ts, "scanlineimage") {
+                part_type = .ScanlineImage
+            } else if slice_eq(ts, "tiledimage") {
+                part_type = .TiledImage
+            } else if slice_eq(ts, "deepscanline") {
+                part_type = .DeepScanline
+            } else if slice_eq(ts, "deeptile") {
+                part_type = .DeepTile
+            } else {
+                fail .InvalidAttributeValue { offset: entry_off }
+            }
+            has_type = true
+        } else if slice_eq(attr_name, "chunkCount") {
+            let cc_i: i32 = av.as_i32()?
+            if cc_i < 0i32 {
+                fail .InvalidAttributeValue { offset: entry_off }
+            }
+            declared_chunk_count = cc_i.to_u64()
+            has_chunk_count = true
+        } else if slice_eq(attr_name, "name") {
+            let _ = av.as_string()?
+            has_name = true
+            name_start = val_start
+            name_end = val_end
+        }
+
+        pos = val_end
+    }
+
+    if !found_end {
+        fail .MissingNullTerminator { offset: pos }
+    }
+    let attr_end: u64 = pos
+    let next_pos: u64 = pos + 1u64
+
+    // Validate presence of mandatory OpenEXR attributes
+    if !has_channels { fail .MissingRequiredAttribute { tag: REQ_ATTR_CHANNELS } }
+    if !has_compression { fail .MissingRequiredAttribute { tag: REQ_ATTR_COMPRESSION } }
+    if !has_data_window { fail .MissingRequiredAttribute { tag: REQ_ATTR_DATA_WINDOW } }
+    if !has_display_window { fail .MissingRequiredAttribute { tag: REQ_ATTR_DISPLAY_WINDOW } }
+    if !has_line_order { fail .MissingRequiredAttribute { tag: REQ_ATTR_LINE_ORDER } }
+    if !has_pixel_aspect { fail .MissingRequiredAttribute { tag: REQ_ATTR_PIXEL_ASPECT } }
+    if !has_screen_center { fail .MissingRequiredAttribute { tag: REQ_ATTR_SCREEN_CENTER } }
+    if !has_screen_width { fail .MissingRequiredAttribute { tag: REQ_ATTR_SCREEN_WIDTH } }
+
+    data_window.validate()?
+    display_window.validate()?
+
+    if flags.is_multi_part {
+        if !has_name { fail .MissingRequiredAttribute { tag: REQ_ATTR_NAME } }
+        if !has_type { fail .MissingRequiredAttribute { tag: REQ_ATTR_TYPE } }
+        if !has_chunk_count { fail .MissingRequiredAttribute { tag: REQ_ATTR_CHUNK_COUNT } }
+    }
+
+    let is_tiled_part: bool = flags.is_tiled
+        || part_type == .TiledImage
+        || part_type == .DeepTile
+    let is_deep_part: bool = part_type == .DeepScanline
+        || part_type == .DeepTile
+        || (!has_type && flags.is_non_image)
+
+    if is_tiled_part && !has_tiles {
+        fail .MissingRequiredAttribute { tag: REQ_ATTR_TILES }
+    }
+
+    // Validate channel list: non-empty, strictly ascending ASCII names, valid sampling
+    let w: u64 = data_window.width()
+    let h: u64 = data_window.height()
+    let cit: ChannelIter = ChannelIter {
+        data: data[chlist_start..chlist_end],
+        pos: 0u64,
+        max_name_len,
+    }
+    let ch_count: u64 = 0u64
+    let bpp: u64 = 0u64
+    let has_subsampling: bool = false
+    let prev_name: [u8] = []
+    loop {
+        let .Some(ch) = cit.next()? else { break }
+        if ch_count > 0u64 {
+            if slice_cmp(prev_name, ch.name) >= 0i32 {
+                fail .InvalidChannelList { offset: chlist_start }
+            }
+        }
+        prev_name = ch.name
+        let xs: u64 = ch.x_sampling.to_u64()
+        let ys: u64 = ch.y_sampling.to_u64()
+        if xs != 1u64 || ys != 1u64 {
+            has_subsampling = true
+            if is_tiled_part || is_deep_part {
+                fail .InvalidChannelList { offset: chlist_start }
+            }
+            if (w % xs) != 0u64 || (h % ys) != 0u64 {
+                fail .InvalidChannelList { offset: chlist_start }
+            }
+            if mod_p_i32(data_window.x_min, ch.x_sampling.to_i32()) != 0i32
+                || mod_p_i32(data_window.y_min, ch.y_sampling.to_i32()) != 0i32
+            {
+                fail .InvalidChannelList { offset: chlist_start }
+            }
+        }
+        bpp = checked_add_u64(bpp, ch.sample_type.bytes_per_sample())?
+        ch_count += 1u64
+    }
+    if ch_count == 0u64 {
+        fail .InvalidChannelList { offset: chlist_start }
+    }
+    // Ensure no trailing garbage bytes after the `chlist` terminating 0x00
+    if cit.pos != (chlist_end - chlist_start) {
+        fail .InvalidChannelList { offset: chlist_start + cit.pos }
+    }
+
+    // Compute canonical chunk count and reconcile with optional `chunkCount`
+    let computed_chunks: u64 = if is_tiled_part {
+        compute_tiled_chunk_count(w, h, tile_desc)?
+    } else {
+        div_ceil_u64(h, compression.scan_lines_per_block())
+    }
+    let chunk_count: u64 = if has_chunk_count {
+        if declared_chunk_count != computed_chunks {
+            fail .InvalidAttributeValue { offset: start_pos }
+        }
+        declared_chunk_count
+    } else {
+        computed_chunks
+    }
+
+    ParsedHeaderRaw {
+        part: PartHeaderView {
+            part_index,
+            data,
+            attr_start: start_pos,
+            attr_end,
+            chlist_start,
+            chlist_end,
+            offset_table_start: 0u64,
+            min_chunk_offset: 0u64,
+            chunk_count,
+            data_window,
+            display_window,
+            compression,
+            line_order,
+            pixel_aspect_ratio,
+            screen_window_center,
+            screen_window_width,
+            part_type,
+            has_tiles: is_tiled_part,
+            tile_desc,
+            channel_count: ch_count,
+            bytes_per_pixel: bpp,
+            has_subsampling,
+            has_name,
+            name_start,
+            name_end,
+            is_multi_part: flags.is_multi_part,
+            is_long_names: flags.is_long_names,
+            is_deep: is_deep_part,
+        },
+        next_pos,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Top-Level File View (`ExrFileView`) & Part Iterator
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation validated view of an OpenEXR 2.0 single-part or multi-part file.
+@derive(Copy)
+pub struct ExrFileView {
+    pub data: [u8]
+    pub flags: ExrHeaderFlags
+    pub headers_start: u64
+    pub headers_end: u64
+    pub offset_tables_start: u64
+    pub offset_tables_end: u64
+    pub part_count: u64
+    pub part0: PartHeaderView
+}
+
+/// Zero-allocation iterator over all parts in an `ExrFileView`.
+@derive(Copy)
+pub struct PartHeaderIter {
+    priv data: [u8]
+    priv flags: ExrHeaderFlags
+    priv header_pos: u64
+    priv offset_pos: u64
+    priv min_chunk_offset: u64
+    priv index: u64
+    priv total: u64
+}
+
+pub fn PartHeaderIter.next(mut it: PartHeaderIter) -> Option<PartHeaderView> fails { ExrError } {
+    if it.index >= it.total {
+        return .None
+    }
+    let parsed: ParsedHeaderRaw = parse_one_part_header(it.data, it.header_pos, it.index, it.flags)?
+    let p: PartHeaderView = parsed.part
+    p.offset_table_start = it.offset_pos
+    p.min_chunk_offset = it.min_chunk_offset
+    it.header_pos = parsed.next_pos
+    it.offset_pos += p.chunk_count * 8u64
+    it.index += 1u64
+    .Some(p)
+}
+
+/// Parse and validate an OpenEXR 2.0 file buffer with **0 heap allocations**.
+///
+/// Validates magic `0x01312F76`, version `1`/`2`, feature flags, all part headers,
+/// mandatory attributes, sorted channel lists, and chunk offset table bounds.
+pub fn ExrFileView.parse(data: [u8]) -> ExrFileView fails { ExrError } {
+    let n: u64 = data.len()
+    if n < 8u64 {
+        fail .Truncated { offset: 0u64, needed: 8u64, available: n }
+    }
+    let magic: u32 = std.bytes.load_u32_le(data, 0u64)
+    if magic != EXR_MAGIC_LE {
+        fail .InvalidMagic { found: magic }
+    }
+    let vf: u32 = std.bytes.load_u32_le(data, 4u64)
+    let version: u8 = (vf & 0xFFu32).to_u8()
+    if version != 2u8 && version != 1u8 {
+        fail .UnsupportedVersion { version }
+    }
+    let raw_flags: u32 = vf & 0xFFFF_FF00u32
+    if (raw_flags & (VALID_FLAGS_MASK ^ 0xFFFF_FF00u32)) != 0u32 {
+        fail .InvalidFlags { flags: vf }
+    }
+    let is_tiled: bool = (raw_flags & FLAG_TILED) != 0u32
+    let is_long_names: bool = (raw_flags & FLAG_LONG_NAMES) != 0u32
+    let is_non_image: bool = (raw_flags & FLAG_NON_IMAGE) != 0u32
+    let is_multi_part: bool = (raw_flags & FLAG_MULTI_PART) != 0u32
+
+    // OpenEXR 2.0 spec: bit 9 (single-part tiled) is mutually exclusive with bits 11 & 12.
+    if is_tiled && (is_non_image || is_multi_part) {
+        fail .InvalidFlags { flags: vf }
+    }
+
+    let flags: ExrHeaderFlags = ExrHeaderFlags {
+        version,
+        is_tiled,
+        is_long_names,
+        is_non_image,
+        is_multi_part,
+        raw: vf,
+    }
+
+    let headers_start: u64 = 8u64
+    let pos: u64 = headers_start
+    let part_count: u64 = 0u64
+    let total_chunks: u64 = 0u64
+
+    // Always parse part 0 first so it can be cached inline for O(1) single-part access.
+    if is_multi_part {
+        if pos >= n {
+            fail .Truncated { offset: pos, needed: 1u64, available: 0u64 }
+        }
+        if data[pos] == 0u8 {
+            fail .InvalidPartCount
+        }
+    }
+    let p0_raw: ParsedHeaderRaw = parse_one_part_header(data, pos, 0u64, flags)?
+    let part0: PartHeaderView = p0_raw.part
+    pos = p0_raw.next_pos
+    part_count = 1u64
+    total_chunks = part0.chunk_count
+
+    if is_multi_part {
+        loop {
+            if pos >= n {
+                fail .MissingNullTerminator { offset: pos }
+            }
+            if data[pos] == 0u8 {
+                pos += 1u64
+                break
+            }
+            let pr: ParsedHeaderRaw = parse_one_part_header(data, pos, part_count, flags)?
+            total_chunks = checked_add_u64(total_chunks, pr.part.chunk_count)?
+            pos = pr.next_pos
+            part_count += 1u64
+        }
+    }
+
+    let headers_end: u64 = pos
+    let offset_tables_start: u64 = headers_end
+    let offset_table_bytes: u64 = checked_mul_u64(total_chunks, 8u64)?
+    if offset_table_bytes > n - offset_tables_start {
+        fail .Truncated {
+            offset: offset_tables_start,
+            needed: offset_table_bytes,
+            available: n - offset_tables_start,
+        }
+    }
+    let offset_tables_end: u64 = offset_tables_start + offset_table_bytes
+
+    part0.offset_table_start = offset_tables_start
+    part0.min_chunk_offset = offset_tables_end
+
+    ExrFileView {
+        data,
+        flags,
+        headers_start,
+        headers_end,
+        offset_tables_start,
+        offset_tables_end,
+        part_count,
+        part0,
+    }
+}
+
+/// Access part `idx` (`0..part_count`). Part `0` is returned in O(1) directly from cache.
+pub fn ExrFileView.part(f: ExrFileView, idx: u64) -> PartHeaderView fails { ExrError } {
+    if idx >= f.part_count {
+        fail .PartOutOfBounds { part: idx, total: f.part_count }
+    }
+    if idx == 0u64 {
+        return f.part0
+    }
+    let hpos: u64 = f.headers_start
+    let opos: u64 = f.offset_tables_start
+    let cur: u64 = 0u64
+    while cur < f.part_count {
+        let parsed: ParsedHeaderRaw = parse_one_part_header(f.data, hpos, cur, f.flags)?
+        let p: PartHeaderView = parsed.part
+        p.offset_table_start = opos
+        p.min_chunk_offset = f.offset_tables_end
+        if cur == idx {
+            return p
+        }
+        hpos = parsed.next_pos
+        opos += p.chunk_count * 8u64
+        cur += 1u64
+    }
+    fail .PartOutOfBounds { part: idx, total: f.part_count }
+}
+
+/// Zero-allocation iterator over every part header in the file.
+@inline(always)
+pub fn ExrFileView.parts(f: ExrFileView) -> PartHeaderIter {
+    PartHeaderIter {
+        data: f.data,
+        flags: f.flags,
+        header_pos: f.headers_start,
+        offset_pos: f.offset_tables_start,
+        min_chunk_offset: f.offset_tables_end,
+        index: 0u64,
+        total: f.part_count,
+    }
+}

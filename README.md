@@ -119,6 +119,27 @@ let exr_bytes: Vec<u8> = wr.finish()?
 | `codec_tests.blood` | 8 tests covering predictor/interleaver, RLE, Adler-32, real `BTYPE=2` dynamic Huffman zlib, `NONE`/`RLE`/`ZIPS`/`ZIP`, mixed channels, raw fallback, multi-part, unsupported PIZ |
 | `property_tests.blood` | 4 tests: `@budget(max_heap_allocs: 0)` proofs, `std.Tape` writer/decoder round-trip, and zero-trap fuzzing |
 
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `exr` 1.74.3 using identical fixtures, identical FNV-1a 64-bit output checksums (`2069161931090892395`), ABBA interleaving, and `5×` liveness gates. Full harness and all 164 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 162-exr-hdr Benchmark Workload (OpenEXR 2.0 HDR Cinema/VFX — `NONE` + `RLE` + `ZIPS` + `ZIP`)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.669 ms/call | 0.558 ms/call | Rust 1.20× faster |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1836 KiB | 3252 KiB | -44% |
+| **Native ELF binary** (stripped release) | 177.7 KiB | 800.6 KiB | -78% |
+| **Release build time** (cold) | 2.1s | 10.5s | 5.0× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.768 ms/call | 0.648 ms/call | Rust 1.18× faster |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 41.8 KiB / **17.6 KiB** | 391.4 KiB / 121.5 KiB | -86% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 27.1 KiB / **13.5 KiB** | 279.7 KiB / 112.2 KiB | -88% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=24 executed=24 passed=24 failed=0 skipped=0 refused=0` (0.91s) | — | 0 failed, 0 refused |
+
+> **Honest note:** Rust leads **1.20×** natively (`0.669 ms` vs `0.558 ms`) and Rust leads **1.18×** in WASM32 (-88% `Oz` gz), with `0 unsafe`, `caps: []`, -78% native ELF, and -44% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
+
 ## License
 
 BSD 3-Clause License — see [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).

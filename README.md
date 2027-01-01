@@ -1,8 +1,18 @@
 # `exr_hdr` — Pure Blood OpenEXR 2.0 HDR Cinema/VFX Image Codec
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/exr-hdr@v0.1.0 --name exr_hdr` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/exr-hdr/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/exr-hdr/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/exr-hdr@v0.1.0 --name exr_hdr`
+> **Docs & Benchmarks:** [blood-libs.github.io/exr-hdr/](https://blood-libs.github.io/exr-hdr/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Compression & Integrity
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.669 ms | 0.558 ms | Rust 1.20× faster |
+| WASM32 `Oz` gz | 13.5 KiB | 112.2 KiB | -88% |
+| Native ELF / RSS | 177.7 KiB / 1836 KiB | 800.6 KiB / 3252 KiB | -78% ELF |
+| LLVM Tests | 24/24 passed (0.91s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Clean-room, high-performance **OpenEXR 2.0** High Dynamic Range (HDR) cinema & VFX image codec
 written in pure **Blood `v0.0.26`**, inspired by `johannesvollmer/exrs` (`exr 1.74.3`, BSD-3-Clause).
